@@ -5,6 +5,8 @@ tools.env
 # 运行产物（每次运行重新生成，且日志里会记录本机绝对路径）
 out/
 work/
+out_agent/
+work_agent/
 *.vcd
 *.vvp
 *.log

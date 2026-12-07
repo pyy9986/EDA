@@ -222,13 +222,32 @@ def _norm(val: str, meta) -> str:
     return bits.lstrip("0") or "0"
 
 
+def _canonicalize_events(ev: list) -> list:
+    """将同一仿真时刻的零延迟毛刺合并为该时刻最终稳态值，并折叠相邻重复值。"""
+    if not ev:
+        return ev
+    by_time = []
+    for t, val in ev:
+        if by_time and by_time[-1][0] == t:
+            by_time[-1] = (t, val)
+        else:
+            by_time.append((t, val))
+    dedup = []
+    for t, val in by_time:
+        if not dedup or dedup[-1][1] != val:
+            dedup.append((t, val))
+    return dedup
+
+
 def compare_vcd(gold: dict, opt: dict, out_names: list):
-    """按输出端口逐时刻比对波形，返回 (pass, 详情)。"""
+    """按输出端口逐时刻比对波形（忽略同刻零延迟毛刺与冗余重复转储），返回 (pass, 详情)。"""
     details = []
     ok = True
     for name in out_names:
-        ge = gold.get(name)
-        oe = opt.get(name)
+        ge_raw = gold.get(name)
+        oe_raw = opt.get(name)
+        ge = _canonicalize_events(ge_raw) if ge_raw is not None else None
+        oe = _canonicalize_events(oe_raw) if oe_raw is not None else None
         if ge is None or oe is None:
             ok = False
             details.append(ui.fill(ui.get("equiv.detail_missing"), name=name,

@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git ls-tree *)",
+      "Bash(git check-ignore *)",
+      "Bash(awk -F/ '{print $1}')",
+      "Bash(grep -rniE \"api[_-]?key|secret|token|password|sk-[a-z0-9]{16,}\" --include=\"*.py\" --include=\"*.json\" --include=\"*.md\" --include=\"*.txt\" . --exclude-dir=.git --exclude-dir=node_modules -l)",
+      "Bash(grep -rnE \"\\(sk-[A-Za-z0-9_-]{20,}|[A-Fa-f0-9]{32,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}\\)\" . --exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=out_agent)"
+    ]
+  }
+}

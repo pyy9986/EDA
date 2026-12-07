@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""
+run_agent.py —— 基于 LangGraph 的全自动 RTL 优化 CLI 入口
+
+用法示例：
+  # 单用例全自动优化
+  python run_agent.py --baseline case/case1/rtl.v --exp-tag v1_test
+
+  # 一键批量跑全部公开用例 (case1~case8)
+  python run_agent.py --all-cases --max-rounds 3 --exp-tag v1_all
+
+  # 指定子集运行
+  python run_agent.py --cases case1,case2,case5 --exp-tag v1_sub
+
+  # 零成本 Mock 闭环验证
+  python run_agent.py --baseline case/case1/rtl.v --mock normal --no-csv
+
+  # 导出 LangGraph 真实 Mermaid 流程图
+  python run_agent.py --export-graph plan/agent_graph.mmd
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from agent import eda, graph, report  # noqa: E402
+from agent.state import OptState  # noqa: E402
+
+
+def _resolve_cases(args: argparse.Namespace) -> list[tuple[str, str]]:
+    if args.all_cases:
+        names = [f"case{i}" for i in range(1, 9)]
+        return [(n, os.path.join(SCRIPT_DIR, "case", n, "rtl.v")) for n in names]
+
+    if args.cases:
+        out: list[tuple[str, str]] = []
+        for raw in args.cases.split(","):
+            name = raw.strip()
+            if not name:
+                continue
+            path = os.path.join(SCRIPT_DIR, "case", name, "rtl.v")
+            out.append((name, path))
+        return out
+
+    baseline = args.baseline
+    if not os.path.isfile(baseline):
+        baseline = os.path.join(SCRIPT_DIR, baseline)
+    baseline = os.path.abspath(baseline)
+    case_name = args.case_name or os.path.basename(os.path.dirname(baseline))
+    return [(case_name, baseline)]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="LangGraph 全自动 RTL 优化流水线")
+    ap.add_argument("--baseline", default="case/case1/rtl.v", help="基线 RTL 文件路径")
+    ap.add_argument("--case-name", default="", help="自定义用例名（默认取基线父目录名）")
+    ap.add_argument("--top", default="", help="顶层模块名（留空自动探测）")
+    ap.add_argument("--all-cases", action="store_true", help="一键批量运行 case1~case8")
+    ap.add_argument("--cases", default="", help="逗号分隔的公开用例名，如 case1,case3,case5")
+    ap.add_argument("--outdir", default="", help="单用例输出目录（默认 out_agent/<case>）")
+    ap.add_argument("--equiv-tb", default="file", choices=["file", "auto", "llm", "skip"],
+                    help="等价性验证激励模式（默认 file，无预置 TB 时自动降级 auto）")
+    ap.add_argument("--tb-file", default="", help="手动指定 testbench 路径（仅单用例有效）")
+    ap.add_argument("--env-file", default=os.path.join(SCRIPT_DIR, ".env"), help=".env 配置文件路径")
+    ap.add_argument("--backend", default="", choices=["", "custom", "claude-cli"], help="覆盖 LLM 后端")
+    ap.add_argument("--max-rounds", type=int, default=3, help="最大主优化轮数（默认 3）")
+    ap.add_argument("--max-repairs", type=int, default=2, help="单轮最大自修复次数（默认 2）")
+    ap.add_argument("--patience", type=int, default=2, help="连续无改进早停阈值（默认 2）")
+    ap.add_argument("--max-tokens", type=int, default=30000, help="单用例总 Token 上限（默认 30000）")
+    ap.add_argument("--temperature", type=float, default=0.2, help="LLM 采样温度（默认 0.2）")
+    ap.add_argument("--llm-timeout", type=int, default=300, help="单次 LLM 超时秒数")
+    ap.add_argument("--eda-timeout", type=int, default=120, help="单次 Yosys/仿真超时秒数")
+    ap.add_argument("--exp-tag", default="langgraph_v1", help="实验标签（写入 results.csv）")
+    ap.add_argument("--strategy", default="langgraph_v1", help="策略名（写入 results.csv）")
+    ap.add_argument("--mock", default="",
+                    choices=["", "normal", "syntax_repair", "equiv_repair", "degrade_rollback"],
+                    help="零成本 Mock 测试模式")
+    ap.add_argument("--no-csv", action="store_true", help="不追加写入 experiments/results.csv")
+    ap.add_argument("--export-graph", default="", help="仅导出 LangGraph Mermaid 图到指定路径并退出")
+    args = ap.parse_args()
+
+    if args.export_graph:
+        out_p = args.export_graph
+        if not os.path.isabs(out_p):
+            out_p = os.path.join(SCRIPT_DIR, out_p)
+        mmd = graph.export_mermaid(out_p)
+        print(f"[agent] LangGraph Mermaid exported to: {out_p}")
+        print(mmd)
+        return
+
+    targets = _resolve_cases(args)
+    if not targets:
+        print("[agent][ERROR] 未指定任何有效测试用例", file=sys.stderr)
+        sys.exit(1)
+
+    results: list[dict] = []
+    t_all = time.time()
+    is_batch = len(targets) > 1
+
+    for case_name, rtl_path in targets:
+        if not os.path.isfile(rtl_path):
+            print(f"[agent][ERROR] 找不到基线文件: {rtl_path}", file=sys.stderr)
+            sys.exit(1)
+
+        outdir = (
+            os.path.abspath(args.outdir)
+            if (args.outdir and not is_batch)
+            else os.path.join(SCRIPT_DIR, "out_agent", args.exp_tag, case_name)
+        )
+        work_dir = os.path.join(SCRIPT_DIR, "work_agent", args.exp_tag, case_name)
+
+        init_state: OptState = {
+            "case_name": case_name,
+            "baseline_path": os.path.abspath(rtl_path),
+            "top": args.top if not is_batch else "",
+            "outdir": outdir,
+            "work_dir": work_dir,
+            "tb_file": args.tb_file if not is_batch else "",
+            "equiv_tb_mode": args.equiv_tb,
+            "env_file": args.env_file,
+            "backend": args.backend,
+            "exp_tag": args.exp_tag,
+            "strategy": args.strategy,
+            "max_rounds": args.max_rounds,
+            "max_repairs": args.max_repairs,
+            "patience": args.patience,
+            "max_total_tokens": args.max_tokens,
+            "temperature": args.temperature,
+            "llm_timeout": args.llm_timeout,
+            "eda_timeout": args.eda_timeout,
+            "mock_mode": args.mock,
+            "record_csv": not args.no_csv,
+            "start_time": time.time(),
+        }
+
+        final_state = graph.run_single_case(init_state)
+        results.append(dict(final_state))
+
+        if not is_batch:
+            print()
+            print(final_state.get("report_text", ""))
+            print(f"[agent] 最优 RTL: {final_state.get('final_rtl_path')}")
+            print(f"[agent] 报告路径: {final_state.get('report_path')}")
+
+    if is_batch:
+        summary_path = os.path.join(SCRIPT_DIR, "out_agent", args.exp_tag, "batch_summary.md")
+        summary_text = report.write_batch_summary(results, summary_path)
+        print()
+        print(summary_text)
+        print(f"[agent] 批量总耗时: {time.time() - t_all:.2f}s | 汇总报告: {summary_path}")
+
+
+if __name__ == "__main__":
+    main()

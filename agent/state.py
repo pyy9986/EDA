@@ -1,0 +1,83 @@
+"""Shared LangGraph state schema for the RTL optimization workflow."""
+
+from __future__ import annotations
+
+from typing import Any, TypedDict
+
+
+class OptState(TypedDict, total=False):
+    # ---- Static run configuration ----
+    case_name: str
+    baseline_path: str
+    top: str
+    outdir: str
+    work_dir: str
+    tb_file: str
+    equiv_tb_mode: str          # "file" | "auto" | "llm" | "skip"
+    env_file: str
+    backend: str                # "" | "custom" | "claude-cli"
+    model_name: str
+    exp_tag: str
+    strategy: str
+    max_rounds: int
+    max_repairs: int
+    patience: int
+    max_total_tokens: int
+    temperature: float
+    llm_timeout: int
+    eda_timeout: int
+    mock_mode: str              # "" (real LLM) | "normal" | "syntax_repair" | "equiv_repair" | "degrade_rollback"
+    record_csv: bool
+
+    # ---- Baseline profile ----
+    baseline_rtl: str
+    circuit_type: str           # "comb" | "seq"
+    base_area: float
+    base_seq_area: float
+    base_depth: int
+    base_summary: str
+
+    # ---- Current iteration / repair working state ----
+    round_idx: int              # 1-based optimization round
+    repair_idx: int             # 0-based repair count within current round
+    action_mode: str            # "init" | "repair" | "refine"
+    last_prompt: str
+    last_raw_response: str
+    candidate_rtl: str
+    candidate_path: str
+    candidate_ok: bool
+    should_repair: bool
+    candidate_area: float
+    candidate_seq_area: float
+    candidate_depth: int
+    candidate_summary: str
+    fail_stage: str             # "" | "extract" | "synthesis" | "equiv"
+    last_error: str
+    equiv_status: str           # "PASS" | "FAIL" | "ERROR" | "SKIP"
+    equiv_log_path: str
+    equiv_tb_source: str
+
+    # ---- Best-so-far tracking ----
+    best_rtl: str
+    best_area: float
+    best_depth: int
+    best_summary: str
+    best_round: int             # 0 means baseline (no better candidate accepted)
+    best_equiv: str             # "BASELINE" | "PASS" | "SKIP"
+    accepted: bool
+    no_improve_streak: int
+
+    # ---- Trajectory & cost metrics ----
+    history: list[dict[str, Any]]
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    llm_calls: int
+    start_time: float
+    elapsed_sec: float
+    stop_reason: str
+
+    # ---- Final outputs ----
+    final_rtl_path: str
+    report_path: str
+    report_text: str

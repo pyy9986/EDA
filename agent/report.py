@@ -1,0 +1,269 @@
+"""Report generation, Best-so-far RTL emission, and CSV experiment logging."""
+
+from __future__ import annotations
+
+import csv
+import datetime
+import os
+import subprocess
+from typing import Any
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_CSV_PATH = os.path.join(ROOT_DIR, "experiments", "results.csv")
+
+CSV_FIELDS = [
+    "timestamp",
+    "exp_tag",
+    "git_commit",
+    "model",
+    "strategy",
+    "case",
+    "top",
+    "base_area",
+    "opt_area",
+    "area_delta_pct",
+    "base_depth",
+    "opt_depth",
+    "depth_delta_pct",
+    "equiv",
+    "accepted",
+    "rounds",
+    "llm_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "elapsed_sec",
+    "stop_reason",
+]
+
+
+def _git_short_hash() -> str:
+    try:
+        p = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT_DIR,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if p.returncode == 0:
+            return p.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _pct(base: float, opt: float) -> float:
+    if base == 0:
+        return 0.0
+    return (opt - base) / base * 100.0
+
+
+def build_case_report(state: dict[str, Any]) -> str:
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    base_area = float(state.get("base_area", 0.0))
+    opt_area = float(state.get("best_area", base_area))
+    base_depth = int(state.get("base_depth", 0))
+    opt_depth = int(state.get("best_depth", base_depth))
+    area_delta = _pct(base_area, opt_area)
+    depth_delta = _pct(float(base_depth), float(opt_depth))
+
+    accepted = bool(state.get("accepted", False))
+    best_round = int(state.get("best_round", 0))
+    best_equiv = state.get("best_equiv", "BASELINE")
+    elapsed = float(state.get("elapsed_sec", 0.0))
+    p_tok = int(state.get("prompt_tokens", 0))
+    c_tok = int(state.get("completion_tokens", 0))
+    t_tok = int(state.get("total_tokens", 0))
+    llm_calls = int(state.get("llm_calls", 0))
+    stop_reason = state.get("stop_reason", "")
+    ctype = "时序 (Sequential)" if state.get("circuit_type") == "seq" else "组合 (Combinational)"
+
+    if accepted:
+        verdict_line = (
+            f"**[PASS] 接受优化**（采纳第 {best_round} 轮最优合法版本；"
+            f"面积变化 `{area_delta:+.2f}%`，逻辑深度变化 `{depth_delta:+.2f}%`）"
+        )
+    else:
+        verdict_line = (
+            "**[FALLBACK] 回滚至基线 RTL**（未找到同时满足等价性与延时约束的更优版本，已安全输出原始基线）"
+        )
+
+    lines = [
+        f"# RTL 自动优化报告 — {state.get('case_name', state.get('top', ''))}",
+        "",
+        f"- **生成时间**：{ts}",
+        f"- **基线文件**：`{state.get('baseline_path', '')}`",
+        f"- **顶层模块**：`{state.get('top', '')}`（{ctype}）",
+        f"- **模型 / 策略**：`{state.get('model_name', '-')}` / `{state.get('strategy', 'langgraph_v1')}`",
+        f"- **停止原因**：`{stop_reason}`",
+        "",
+        "## 1. 核心 PPA 与成本汇总",
+        "",
+        "| 指标 | 基线 | 最终最优 | 变化 |",
+        "| :--- | :---: | :---: | :---: |",
+        f"| 芯片面积 (µm²) | {base_area:.3f} | {opt_area:.3f} | {area_delta:+.2f}% |",
+        f"| 逻辑深度 (`ltp`) | {base_depth} | {opt_depth} | {depth_delta:+.2f}% |",
+        f"| 等价性状态 | — | {best_equiv} | {'PASS' if accepted else 'FALLBACK'} |",
+        f"| LLM 调用次数 | — | {llm_calls} | — |",
+        f"| Token 消耗 (in / out / total) | — | {p_tok} / {c_tok} / {t_tok} | — |",
+        f"| 端到端耗时 (s) | — | {elapsed:.2f} | — |",
+        "",
+        "## 2. 验收结论",
+        "",
+        verdict_line,
+        "",
+        "## 3. 多轮演进轨迹",
+        "",
+        "| 轮次 | 修复次 | 模式 | 面积 (µm²) | 深度 (`ltp`) | 验证状态 | 本次 Token | 备注 |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+
+    for item in state.get("history", []):
+        a_str = f"{item['area']:.3f}" if item.get("area") is not None else "-"
+        d_str = str(item["depth"]) if item.get("depth") is not None else "-"
+        tok_str = str(item.get("tokens", 0))
+        note = str(item.get("note", "")).replace("|", "/").replace("\n", " ")
+        lines.append(
+            f"| {item.get('round', '-')} | {item.get('repair', 0)} | {item.get('mode', '-')} "
+            f"| {a_str} | {d_str} | {item.get('status', '-')} | {tok_str} | {note} |"
+        )
+
+    lines.extend([
+        "",
+        "## 4. 最优版本综合画像",
+        "",
+        state.get("best_summary") or state.get("base_summary", ""),
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def write_case_outputs(state: dict[str, Any]) -> tuple[str, str, str]:
+    outdir = state["outdir"]
+    os.makedirs(outdir, exist_ok=True)
+    final_rtl_path = os.path.join(outdir, "optimized.v")
+    report_path = os.path.join(outdir, "report.md")
+
+    best_rtl = state.get("best_rtl") or state.get("baseline_rtl", "")
+    with open(final_rtl_path, "w", encoding="utf-8") as fh:
+        fh.write(best_rtl.rstrip() + "\n")
+
+    report_text = build_case_report(state)
+    with open(report_path, "w", encoding="utf-8") as fh:
+        fh.write(report_text)
+
+    if state.get("record_csv", True):
+        append_csv_record(state, DEFAULT_CSV_PATH)
+
+    return final_rtl_path, report_path, report_text
+
+
+def append_csv_record(state: dict[str, Any], csv_path: str = DEFAULT_CSV_PATH) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
+    base_area = float(state.get("base_area", 0.0))
+    opt_area = float(state.get("best_area", base_area))
+    base_depth = int(state.get("base_depth", 0))
+    opt_depth = int(state.get("best_depth", base_depth))
+
+    row = {
+        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "exp_tag": state.get("exp_tag", "default"),
+        "git_commit": _git_short_hash(),
+        "model": state.get("model_name", "-"),
+        "strategy": state.get("strategy", "langgraph_v1"),
+        "case": state.get("case_name", ""),
+        "top": state.get("top", ""),
+        "base_area": f"{base_area:.3f}",
+        "opt_area": f"{opt_area:.3f}",
+        "area_delta_pct": f"{_pct(base_area, opt_area):+.2f}",
+        "base_depth": str(base_depth),
+        "opt_depth": str(opt_depth),
+        "depth_delta_pct": f"{_pct(float(base_depth), float(opt_depth)):+.2f}",
+        "equiv": state.get("best_equiv", "BASELINE"),
+        "accepted": "1" if state.get("accepted") else "0",
+        "rounds": str(state.get("round_idx", 0)),
+        "llm_calls": str(state.get("llm_calls", 0)),
+        "prompt_tokens": str(state.get("prompt_tokens", 0)),
+        "completion_tokens": str(state.get("completion_tokens", 0)),
+        "total_tokens": str(state.get("total_tokens", 0)),
+        "elapsed_sec": f"{float(state.get('elapsed_sec', 0.0)):.2f}",
+        "stop_reason": state.get("stop_reason", ""),
+    }
+
+    need_header = not os.path.isfile(csv_path) or os.path.getsize(csv_path) == 0
+    if not need_header:
+        with open(csv_path, encoding="utf-8") as fh:
+            first_line = fh.readline().strip()
+        if first_line != ",".join(CSV_FIELDS):
+            # Preserve old file if schema differs only if it has data rows; overwrite if header-only
+            with open(csv_path, encoding="utf-8") as fh:
+                all_lines = [ln for ln in fh.readlines() if ln.strip()]
+            if len(all_lines) <= 1:
+                need_header = True
+                mode = "w"
+            else:
+                mode = "a"
+        else:
+            mode = "a"
+    else:
+        mode = "w"
+
+    with open(csv_path, mode, encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+        if need_header:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def write_batch_summary(results: list[dict[str, Any]], out_path: str) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "# 批量 RTL 自动优化汇总报告",
+        "",
+        f"- **生成时间**：{ts}",
+        f"- **用例数量**：{len(results)}",
+        "",
+        "| 用例 | 模块 | 类型 | 基线面积 | 最优面积 | 面积变化 | 基线深度 | 最优深度 | 等价 | 接受 | Tokens | 耗时(s) |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    total_tokens = 0
+    total_sec = 0.0
+    accepted_cnt = 0
+    area_deltas: list[float] = []
+
+    for r in results:
+        ba = float(r.get("base_area", 0.0))
+        oa = float(r.get("best_area", ba))
+        bd = int(r.get("base_depth", 0))
+        od = int(r.get("best_depth", bd))
+        ad = _pct(ba, oa)
+        area_deltas.append(ad)
+        tok = int(r.get("total_tokens", 0))
+        sec = float(r.get("elapsed_sec", 0.0))
+        acc = bool(r.get("accepted", False))
+        total_tokens += tok
+        total_sec += sec
+        if acc:
+            accepted_cnt += 1
+        lines.append(
+            f"| {r.get('case_name', '')} | `{r.get('top', '')}` | {r.get('circuit_type', '')} "
+            f"| {ba:.3f} | {oa:.3f} | {ad:+.2f}% | {bd} | {od} "
+            f"| {r.get('best_equiv', '')} | {'PASS' if acc else 'FALLBACK'} | {tok} | {sec:.2f} |"
+        )
+
+    avg_area = sum(area_deltas) / len(area_deltas) if area_deltas else 0.0
+    lines.extend([
+        "",
+        "## 汇总统计",
+        f"- **正收益接受率**：{accepted_cnt}/{len(results)}",
+        f"- **平均面积变化**：{avg_area:+.2f}%",
+        f"- **总 Token 消耗**：{total_tokens}",
+        f"- **总耗时**：{total_sec:.2f} s",
+        "",
+    ])
+    content = "\n".join(lines)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return content
