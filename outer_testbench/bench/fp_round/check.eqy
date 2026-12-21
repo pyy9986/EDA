@@ -1,0 +1,13 @@
+[gold]
+read -sv ${gold}
+chparam -set DAT_WIDTH 24 fp_rounding
+prep -top ${top}
+
+[gate]
+read -sv ${gate}
+chparam -set DAT_WIDTH 24 fp_rounding
+prep -top ${top}
+
+[strategy sat]
+use sat
+depth 1

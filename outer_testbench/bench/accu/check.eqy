@@ -1,0 +1,16 @@
+[gold]
+read -sv /workspace/bench/accu/accu.v
+prep -top accu
+
+[gate]
+read -sv ${gate}
+prep -top accu
+
+[match *]
+nodefault
+gold-match clk
+
+[strategy sby]
+use sby
+engine abc pdr
+depth 12

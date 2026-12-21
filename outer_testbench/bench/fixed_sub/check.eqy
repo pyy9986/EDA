@@ -1,0 +1,19 @@
+[gold]
+read -sv /workspace/bench/fixed_sub/fixed_sub.v
+chparam -set Q 15 fixed_point_subtractor
+chparam -set N 32 fixed_point_subtractor
+prep -top fixed_point_subtractor
+
+[gate]
+read -sv ${gate}
+chparam -set Q 15 fixed_point_subtractor
+chparam -set N 32 fixed_point_subtractor
+prep -top fixed_point_subtractor
+
+[match *]
+nodefault
+gold-match a
+
+[strategy sat]
+use sat
+depth 1

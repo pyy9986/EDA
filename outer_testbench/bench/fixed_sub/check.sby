@@ -1,0 +1,21 @@
+[options]
+mode prove
+depth 1
+
+[engines]
+smtbmc z3
+
+[script]
+read_verilog -sv gold.v
+rename fixed_point_subtractor gold
+
+read_verilog -sv gold.v
+rename fixed_point_subtractor gate
+
+read_verilog -sv -formal miter.sv
+prep -top miter
+
+[files]
+/workspace/bench/fixed_sub/miter.sv
+gold.v /workspace/bench/fixed_sub/fixed_sub.v
+#gate.v ${gate}

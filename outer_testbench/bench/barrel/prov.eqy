@@ -1,0 +1,14 @@
+[options]
+splitnets off
+
+[gold]
+read -sv ${gold}
+prep -top ${top}
+
+[gate]
+read -sv ${gate}
+prep -top ${top}
+
+[strategy sat]
+use sat
+depth 1

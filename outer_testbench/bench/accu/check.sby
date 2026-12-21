@@ -1,0 +1,22 @@
+[options]
+mode prove
+depth 16
+
+[engines]
+aiger suprove #(0 seconds, status=PASS)
+abc pdr #(0 seconds, status=PASS)
+
+[script]
+read_verilog -sv gold.v
+rename accu gold
+
+read_verilog -sv gate.v
+rename accu gate
+
+read_verilog -sv -formal miter.sv
+prep -top miter
+
+[files]
+gold.v /workspace/bench/accu/accu.v
+/workspace/bench/accu/miter.sv
+gate.v ${gate}

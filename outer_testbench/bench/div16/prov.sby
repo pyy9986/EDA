@@ -1,0 +1,14 @@
+[options]
+mode bmc
+depth 1
+
+[engines]
+smtbmc z3
+
+[script]
+read_verilog -sv /workspace/bench/div16/div16-2.sv
+read_verilog -formal -sv check.sv
+prep -top check
+
+[files]
+/workspace/bench/div16/check.sv

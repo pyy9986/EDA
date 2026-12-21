@@ -1,0 +1,21 @@
+[options]
+mode prove
+
+[engines]
+aiger suprove #(1 seconds, status=PASS)
+abc pdr #(0 seconds, status=PASS)
+
+[script]
+read_verilog -sv gold.v
+rename radix2_div gold
+
+read_verilog -sv gate.v
+rename radix2_div gate
+
+read_verilog -sv -formal miter.sv
+prep -top miter
+
+[files]
+/workspace/bench/radix2_div/miter.sv
+gold.v /workspace/bench/radix2_div/radix2_div.v
+gate.v ${gate}

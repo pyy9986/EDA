@@ -1,0 +1,25 @@
+[options]
+mode prove
+depth 1
+
+[engines]
+aiger suprove #(0 seconds, status=PASS)
+smtbmc --nounroll z3 -- --noincr #(0 seconds, status=PASS)
+
+[script]
+read_verilog -sv gold.v
+rename barrel_shifter gold
+flatten gold
+rename mux2X1 mux2X1_gold
+
+read_verilog -sv gate.v
+rename barrel_shifter gate
+flatten gate
+
+read_verilog -sv -formal miter.sv
+prep -top miter
+
+[files]
+gold.v /workspace/bench/barrel/barrel_mux.v
+/workspace/bench/barrel/miter.sv
+gate.v ${gate}

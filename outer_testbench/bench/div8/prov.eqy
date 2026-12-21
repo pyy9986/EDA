@@ -1,0 +1,15 @@
+[gold]
+read -sv ${gold}
+prep -top ${top}
+
+[gate]
+read -sv ${gate}
+prep -top ${top}
+
+[match *]
+nodefault
+gold-match A
+
+[strategy sby]
+use sat
+depth 1

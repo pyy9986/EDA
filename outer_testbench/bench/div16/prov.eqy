@@ -1,0 +1,15 @@
+[gold]
+read -sv ${gold}
+prep -top ${top}
+
+[gate]
+read -sv ${gate}
+prep -top ${top}
+
+[collect *]
+bind remainder*
+bind candidate*
+
+[strategy sby]
+use sat
+depth 1

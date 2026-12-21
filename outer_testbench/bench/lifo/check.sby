@@ -1,0 +1,21 @@
+[options]
+mode prove
+
+[engines]
+aiger suprove #(0 seconds, status=PASS)
+abc pdr #(0 seconds, status=PASS)
+
+[script]
+read_verilog -sv gold.v
+rename LIFObuffer gold
+
+read_verilog -sv gate.v
+rename LIFObuffer gate
+
+read_verilog -sv -formal miter.sv
+prep -top miter
+
+[files]
+/workspace/bench/lifo/miter.sv
+gold.v /workspace/bench/lifo/lifo.v
+gate.v ${gate}

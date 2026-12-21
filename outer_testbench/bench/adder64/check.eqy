@@ -1,0 +1,12 @@
+[gold]
+read -sv ${gold}
+prep -top ${top}
+
+[gate]
+read -sv ${gate}
+prep -top ${top}
+
+[strategy sby]
+use sby
+engine smtbmc --nounroll z3 -- --noincr
+depth 12
