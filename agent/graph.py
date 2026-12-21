@@ -2,15 +2,72 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import sys
 import time
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 
-from agent import classifier, eda, llm_client, prompts, report
+from agent import classifier, eda, experience, llm_client, local_opt, prompts, report
 from agent.state import OptState
+
+
+_BLOATED_WIRE_RE = re.compile(r"\bwire\s+_\d+_")
+
+
+def _is_bloated_netlist(cand_rtl: str, baseline_rtl: str) -> bool:
+    """Detect flattened Yosys gate-level netlists so we don't blow up LLM context."""
+    if not cand_rtl:
+        return False
+    if _BLOATED_WIRE_RE.search(cand_rtl):
+        return True
+    base_len = len(baseline_rtl or "")
+    return len(cand_rtl) > max(4000, int(base_len * 2.2))
+
+
+def _compact_refine_state(state: OptState) -> tuple[dict[str, Any], str, bool]:
+    """Use compact baseline source in LLM prompt when best_rtl is a bloated gate-level netlist."""
+    best_rtl = state.get("best_rtl") or ""
+    baseline_rtl = state.get("baseline_rtl") or ""
+    if _is_bloated_netlist(best_rtl, baseline_rtl):
+        prompt_state = dict(state)
+        prompt_state["best_rtl"] = baseline_rtl
+        prompt_state["best_summary"] = state.get("base_summary", "")
+        hist = list(state.get("history", []))
+        hist.append({
+            "round": int(state.get("round_idx", 1)),
+            "repair": 0,
+            "mode": "context_guard",
+            "area": state.get("best_area"),
+            "depth": state.get("best_depth"),
+            "status": "COMPACT_BASE",
+            "tokens": 0,
+            "note": (
+                f"当前最优 ({float(state.get('best_area', 0.0)):.3f}µm², ltp={state.get('best_depth')}) "
+                "为门级网表，已回填紧凑源码作为改写起点；新候选必须严格优于该最优指标"
+            ),
+        })
+        prompt_state["history"] = hist
+        return prompt_state, baseline_rtl, True
+    return dict(state), (best_rtl or baseline_rtl), False
+
+
+def _struct_digest(rtl: str) -> str:
+    no_blk = re.sub(r"/\*.*?\*/", "", rtl or "", flags=re.S)
+    no_ln = re.sub(r"//.*", "", no_blk)
+    norm = re.sub(r"\s+", " ", no_ln).strip()
+    return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _extract_plan_lesson(raw_response: str) -> str:
+    if not raw_response:
+        return ""
+    pre = raw_response.split("```")[0].split("<<<<<<<")[0].strip()
+    lines = [ln.strip("- •*\t ") for ln in pre.splitlines() if ln.strip()]
+    return " / ".join(lines[:2])[:150]
 
 
 def _log(msg: str) -> None:
@@ -59,6 +116,50 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         f"area={prof['area']:.3f}, ltp={prof['depth']}, tags={cls['tags']}"
     )
 
+    best_rtl = baseline_rtl
+    best_area = prof["area"]
+    best_depth = prof["depth"]
+    best_summary = prof["summary"]
+    best_round = 0
+    best_equiv = "BASELINE"
+    accepted = False
+    history: list[dict[str, Any]] = []
+    seen = [_struct_digest(baseline_rtl)]
+    model_name = state.get("model_name", "-")
+    stop_reason = ""
+
+    local_mode = state.get("local_mode", "none")
+    if local_mode in ("src", "rtlil", "abc", "full"):
+        _log(f"[{state.get('case_name', top)}] Running 0-token local cross-layer opt (mode={local_mode}) ...")
+        loc = local_opt.run_local_cross_layer(
+            state=dict(state),
+            base_prof=prof,
+            baseline_rtl=baseline_rtl,
+            top=top,
+            tb_file=tb_file,
+            local_mode=local_mode,
+        )
+        history.extend(loc.get("history", []))
+        if loc.get("accepted"):
+            best_rtl = loc["rtl"]
+            best_area = float(loc["area"])
+            best_depth = int(loc["depth"])
+            best_summary = loc["summary"]
+            best_round = 0
+            best_equiv = loc["equiv"]
+            accepted = True
+            seen.append(_struct_digest(best_rtl))
+            pct = ((best_area - prof["area"]) / prof["area"] * 100.0) if prof["area"] > 0 else 0.0
+            _log(
+                f"[{state.get('case_name', top)}] Local {local_mode} BEST: "
+                f"area={best_area:.3f} ({pct:+.2f}%), ltp={best_depth} (wins={loc['win_labels']})"
+            )
+        else:
+            _log(f"[{state.get('case_name', top)}] Local {local_mode}: no better candidate found")
+        if int(state.get("max_rounds", 3)) <= 0:
+            model_name = f"local-{local_mode}"
+            stop_reason = f"local_only ({local_mode})"
+
     return {
         "top": top,
         "tb_file": tb_file,
@@ -71,16 +172,17 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "archetype_tags": cls["tags"],
         "archetype_reasons": cls["reasons"],
         "archetype_summary": cls["summary"],
-        "round_idx": 1,
+        "model_name": model_name,
+        "round_idx": 0 if int(state.get("max_rounds", 3)) <= 0 else 1,
         "repair_idx": 0,
         "action_mode": "init",
-        "best_rtl": baseline_rtl,
-        "best_area": prof["area"],
-        "best_depth": prof["depth"],
-        "best_summary": prof["summary"],
-        "best_round": 0,
-        "best_equiv": "BASELINE",
-        "accepted": False,
+        "best_rtl": best_rtl,
+        "best_area": best_area,
+        "best_depth": best_depth,
+        "best_summary": best_summary,
+        "best_round": best_round,
+        "best_equiv": best_equiv,
+        "accepted": accepted,
         "no_improve_streak": 0,
         "near_best_rtl": "",
         "near_best_area": 0.0,
@@ -91,14 +193,23 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "portfolio_used": False,
         "portfolio_focus": "",
         "preverified": False,
-        "history": [],
+        "post_abc_rescued": False,
+        "seen_digests": seen,
+        "history": history,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
         "llm_calls": 0,
         "start_time": state.get("start_time") or time.time(),
-        "stop_reason": "",
+        "stop_reason": stop_reason,
     }
+
+
+def route_after_analyze(state: OptState) -> Literal["optimize", "report"]:
+    """Skip LLM rounds when running pure local 0-token mode (max_rounds <= 0)."""
+    if int(state.get("max_rounds", 3)) <= 0 or state.get("stop_reason"):
+        return "report"
+    return "optimize"
 
 
 def _should_trigger_portfolio(state: OptState) -> bool:
@@ -162,7 +273,10 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     model_used = state.get("model_name") or cfg.get("model") or "-"
 
     for label, focus, mode_tag in branches:
-        branch_state = dict(state)
+        if mode == "refine":
+            branch_state, _, _ = _compact_refine_state(state)
+        else:
+            branch_state = dict(state)
         branch_state["portfolio_focus"] = focus
         prompt = (
             prompts.build_refine_prompt(branch_state)
@@ -409,21 +523,30 @@ def optimize_node(state: OptState) -> dict[str, Any]:
 
     if mode == "repair":
         prompt = prompts.build_repair_prompt(state)
+        patch_base = state.get("candidate_rtl") or state.get("best_rtl") or state.get("baseline_rtl", "")
     elif mode == "depth_fix":
         prompt = prompts.build_depth_fix_prompt(state)
-    elif mode == "refine":
-        prompt = prompts.build_refine_prompt(state)
+        patch_base = state.get("near_best_rtl") or state.get("best_rtl") or state.get("baseline_rtl", "")
+    elif mode == "refine" or (mode == "init" and state.get("accepted") and state.get("local_mode", "none") != "none"):
+        prompt_state, patch_base, compacted = _compact_refine_state(state)
+        if compacted:
+            _log(f"[{case_name}] Compacted bloated gate-level best_rtl to baseline source for LLM prompt")
+        prompt = prompts.build_refine_prompt(prompt_state)
     else:
         prompt = prompts.build_init_prompt(state)
+        patch_base = state.get("baseline_rtl", "")
+
+    base_temp = float(state.get("temperature", 0.2))
+    eff_temp = base_temp if mode in ("init", "repair") else min(0.65, base_temp + 0.3)
 
     tag = f"r{r_idx}_fix{rep_idx}"
-    _log(f"[{case_name}] Optimize {tag} (mode={mode}, model={cfg.get('model') or '-'}) ...")
+    _log(f"[{case_name}] Optimize {tag} (mode={mode}, T={eff_temp:.2f}, model={cfg.get('model') or '-'}) ...")
 
     try:
         resp = llm_client.call_llm_with_usage(
             prompt=prompt,
             cfg=cfg,
-            temperature=float(state.get("temperature", 0.2)),
+            temperature=eff_temp,
             timeout=int(state.get("llm_timeout", 300)),
             mock_mode=state.get("mock_mode", ""),
             mock_ctx={
@@ -457,13 +580,33 @@ def optimize_node(state: OptState) -> dict[str, Any]:
     new_t = int(state.get("total_tokens", 0)) + int(resp["total_tokens"])
     new_calls = int(state.get("llm_calls", 0)) + 1
 
-    ok, code, err_msg = llm_client.extract_verilog_safe(raw_text, state.get("top", ""))
+    ok, code, err_msg = llm_client.apply_search_replace_safe(patch_base, raw_text, state.get("top", ""))
+    seen = list(state.get("seen_digests") or [])
+    fail_stage = "" if ok else "extract"
     cand_path = os.path.join(state["work_dir"], f"{tag}_cand.v")
     if ok:
-        with open(cand_path, "w", encoding="utf-8") as fh:
-            fh.write(code.rstrip() + "\n")
+        digest = _struct_digest(code)
+        # In v4, block verbatim baseline copies during repair or identical reruns
+        if (
+            state.get("strategy") == "langgraph_v4"
+            and mode == "repair"
+            and digest == _struct_digest(state.get("baseline_rtl", ""))
+        ):
+            ok = False
+            fail_stage = "duplicate"
+            err_msg = "repair 直接抄回了原始基线代码，已拦截并跳过无效验证"
+            _log(f"[{case_name}] Blocked verbatim baseline copy on {tag}")
+        elif state.get("strategy") == "langgraph_v4" and digest in seen:
+            ok = False
+            fail_stage = "duplicate"
+            err_msg = "候选代码与历史版本结构完全相同，跳过重复验证"
+            _log(f"[{case_name}] Skipped duplicate RTL on {tag}")
+        else:
+            seen.append(digest)
+            with open(cand_path, "w", encoding="utf-8") as fh:
+                fh.write(code.rstrip() + "\n")
     else:
-        _log(f"[{case_name}] Extract failed on {tag}: {err_msg}")
+        _log(f"[{case_name}] Extract/patch failed on {tag}: {err_msg}")
 
     return {
         "model_name": resp.get("model") or state.get("model_name") or cfg.get("model") or "-",
@@ -473,7 +616,8 @@ def optimize_node(state: OptState) -> dict[str, Any]:
         "candidate_path": cand_path if ok else "",
         "candidate_ok": ok,
         "preverified": False,
-        "fail_stage": "" if ok else "extract",
+        "seen_digests": seen,
+        "fail_stage": fail_stage,
         "last_error": "" if ok else err_msg,
         "prompt_tokens": new_p,
         "completion_tokens": new_c,
@@ -555,13 +699,38 @@ def verify_node(state: OptState) -> dict[str, Any]:
             depth=state.get("candidate_depth"),
         )
 
-    # 3.1 Previous LLM / extract failure
+    # 3.1 Previous LLM / extract / duplicate failure
     if not state.get("candidate_ok"):
+        st = state.get("fail_stage", "extract")
+        if st == "duplicate":
+            history.append({
+                "round": r_idx,
+                "repair": rep_idx,
+                "mode": mode,
+                "area": None,
+                "depth": None,
+                "status": "DUP_SKIP",
+                "tokens": call_tok,
+                "note": state.get("last_error", "duplicate RTL"),
+            })
+            return {
+                "candidate_ok": False,
+                "preverified": False,
+                "should_repair": False,
+                "fail_stage": "duplicate",
+                "last_error": state.get("last_error", "duplicate RTL"),
+                "history": history,
+            }
         return _fail_update(
-            state.get("fail_stage", "extract"),
-            "LLM_ERR" if state.get("fail_stage") == "llm_error" else "EXTRACT_FAIL",
+            st,
+            "LLM_ERR" if st == "llm_error" else "EXTRACT_FAIL",
             state.get("last_error", "extract failed"),
         )
+
+    # 3.15 Fast 50ms syntax probe (fail fast before Yosys)
+    syn_ok, syn_err = eda.quick_syntax_check(state["candidate_path"])
+    if not syn_ok:
+        return _fail_update("synthesis", "SYNTH_FAIL", syn_err)
 
     # 3.2 Yosys synthesis + PPA profiling
     prof = eda.synthesize_and_profile(
@@ -573,6 +742,44 @@ def verify_node(state: OptState) -> dict[str, Any]:
     )
     if not prof["ok"]:
         return _fail_update("synthesis", "SYNTH_FAIL", prof["error"])
+
+    # 3.25 1-second PPA prescreen (v4): skip expensive equiv checks if PPA is clearly worse
+    if state.get("strategy") == "langgraph_v4" and not state.get("mock_mode"):
+        is_better, b_reason = eda.is_better_candidate(
+            prof["area"], prof["depth"],
+            float(state["best_area"]), int(state["best_depth"]), int(state["base_depth"]),
+        )
+        is_near, _ = eda.is_near_best_candidate(
+            prof["area"], prof["depth"],
+            float(state["best_area"]), int(state["base_depth"]),
+            float(state["near_best_area"]) if state.get("near_best_rtl") else None,
+            int(state["near_best_depth"]) if state.get("near_best_rtl") else None,
+        )
+        if not is_better and not is_near:
+            _log(
+                f"[{case_name}] {tag} PRESCREEN_SKIP: area={prof['area']:.3f}, "
+                f"ltp={prof['depth']} ({b_reason})"
+            )
+            history.append({
+                "round": r_idx,
+                "repair": rep_idx,
+                "mode": mode,
+                "area": prof["area"],
+                "depth": prof["depth"],
+                "status": "PRESCREEN_SKIP",
+                "tokens": call_tok,
+                "note": f"预筛跳过验证 ({b_reason})",
+            })
+            return {
+                "candidate_ok": False,
+                "preverified": False,
+                "should_repair": False,
+                "fail_stage": "prescreen",
+                "last_error": b_reason,
+                "candidate_area": prof["area"],
+                "candidate_depth": prof["depth"],
+                "history": history,
+            }
 
     # 3.3 Layered equivalence verification (L0/L1/L2)
     eq_dir = os.path.join(state["work_dir"], f"equiv_{tag}")
@@ -687,6 +894,20 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                 f"[{case_name}] Round {r_idx} NEW BEST: "
                 f"area={best_area:.3f} (base {base_area:.3f}), ltp={best_depth}"
             )
+            db_p = state.get("experience_db", "")
+            if db_p:
+                da = ((best_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
+                dd = ((best_depth - base_depth) / base_depth * 100.0) if base_depth > 0 else 0.0
+                lesson = _extract_plan_lesson(state.get("last_raw_response", ""))
+                if lesson:
+                    experience.record_skill(
+                        db_p,
+                        state.get("circuit_type", "comb"),
+                        list(state.get("archetype_tags") or []),
+                        lesson,
+                        da,
+                        dd,
+                    )
         else:
             streak += 1
             pct = ((cand_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
@@ -714,6 +935,40 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                         f"[{case_name}] Round {r_idx} NEAR BEST cached ({near_reason}): "
                         f"area={cand_area:.3f} ({pct:+.1f}%), ltp={cand_depth}>{base_depth}"
                     )
+                    # Post-LLM zero-token ABC level/balance rescue for near_best!
+                    if strategy == "langgraph_v4":
+                        rescued = local_opt.rescue_near_best_with_abc(state["candidate_rtl"], dict(state))
+                        if rescued:
+                            best_rtl = rescued["rtl"]
+                            best_area = float(rescued["area"])
+                            best_depth = int(rescued["depth"])
+                            best_summary = rescued["summary"]
+                            best_round = r_idx
+                            best_equiv = rescued["equiv_status"]
+                            accepted = True
+                            streak = 0
+                            near_best_updated = False
+                            near_best_rtl = ""
+                            note = (
+                                f"POST-ABC救活 {rescued['recipe']}! "
+                                f"area={best_area:.3f}, ltp={best_depth}<={base_depth} ({rescued['equiv_src']})"
+                            )
+                            _log(
+                                f"[{case_name}] Round {r_idx} RESCUED by {rescued['recipe']}: "
+                                f"area={best_area:.3f}, ltp={best_depth}<={base_depth}"
+                            )
+                            db_p = state.get("experience_db", "")
+                            if db_p:
+                                da = ((best_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
+                                dd = ((best_depth - base_depth) / base_depth * 100.0) if base_depth > 0 else 0.0
+                                experience.record_skill(
+                                    db_p,
+                                    state.get("circuit_type", "comb"),
+                                    list(state.get("archetype_tags") or []),
+                                    f"{_extract_plan_lesson(state.get('last_raw_response', ''))} + {rescued['recipe']}",
+                                    da,
+                                    dd,
+                                )
                 else:
                     note = (
                         f"拒绝: 面积 {pct:+.1f}% 且 ltp={cand_depth}>{base_depth} ({near_reason})"
@@ -738,6 +993,14 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
         })
     else:
         streak += 1
+        db_p = state.get("experience_db", "")
+        if db_p and state.get("fail_stage") == "equiv":
+            experience.record_anti_pattern(
+                db_p,
+                state.get("circuit_type", "comb"),
+                list(state.get("archetype_tags") or []),
+                eda.summarize_error_note("equiv", state.get("last_error", "")),
+            )
 
     max_rounds = int(state.get("max_rounds", 3))
     patience = int(state.get("patience", 2))
@@ -834,7 +1097,14 @@ def build_graph():
     builder.add_node("report", report_node)
 
     builder.add_edge(START, "analyze")
-    builder.add_edge("analyze", "optimize")
+    builder.add_conditional_edges(
+        "analyze",
+        route_after_analyze,
+        {
+            "optimize": "optimize",
+            "report": "report",
+        },
+    )
     builder.add_edge("optimize", "verify")
     builder.add_conditional_edges(
         "verify",

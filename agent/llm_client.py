@@ -82,6 +82,37 @@ def extract_verilog_safe(text: str, top: str) -> tuple[bool, str, str]:
     return True, src, ""
 
 
+def apply_search_replace_safe(base_rtl: str, text: str, top: str) -> tuple[bool, str, str]:
+    """Apply `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` patches if present, else full Verilog extract."""
+    patch_re = re.compile(
+        r"<<<<<<<\s*SEARCH\s*\r?\n(.*?)\r?\n=======\s*\r?\n(.*?)\r?\n>>>>>>>\s*REPLACE",
+        re.S,
+    )
+    matches = patch_re.findall(text or "")
+    if not matches:
+        return extract_verilog_safe(text, top)
+
+    patched = base_rtl
+    for idx, (old_blk, new_blk) in enumerate(matches, start=1):
+        if not old_blk:
+            return False, "", f"补丁块 #{idx} 的 SEARCH 内容为空"
+        if old_blk not in patched:
+            # Try line-trimmed match fallback for minor whitespace variance
+            norm_old = old_blk.replace("\r\n", "\n")
+            norm_cur = patched.replace("\r\n", "\n")
+            if norm_old in norm_cur:
+                patched = norm_cur.replace(norm_old, new_blk.replace("\r\n", "\n"), 1)
+                continue
+            return False, "", f"补丁块 #{idx} 的 SEARCH 片段未在基准代码中匹配"
+        patched = patched.replace(old_blk, new_blk, 1)
+
+    if not re.search(r"\bmodule\s+[A-Za-z_]", patched) or not re.search(r"\bendmodule\b", patched):
+        return False, "", "应用补丁后的代码缺少完整 module/endmodule 结构"
+    if top and not re.search(r"\bmodule\s+" + re.escape(top) + r"\b", patched):
+        return False, "", f"应用补丁后的代码中缺少顶层模块 `module {top}`"
+    return True, patched.strip(), ""
+
+
 def _mock_generate(prompt: str, mock_mode: str, ctx: dict[str, Any]) -> dict[str, Any]:
     """Deterministic zero-cost mock responses for testing every LangGraph branch."""
     top = ctx.get("top", "barrel_shifter")

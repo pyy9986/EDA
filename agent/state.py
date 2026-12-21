@@ -34,6 +34,10 @@ class OptState(TypedDict, total=False):
     preverified: bool
     enable_formal: bool
     formal_timeout: int
+    local_mode: str             # "none" | "src" | "rtlil" | "abc" | "full"
+    experience_db: str
+    seen_digests: list[str]
+    post_abc_rescued: bool
     record_csv: bool
 
     # ---- Baseline profile ----

@@ -122,6 +122,20 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
     focus = state.get("portfolio_focus", "")
     if focus in PORTFOLIO_DIRECTIVES:
         text += PORTFOLIO_DIRECTIVES[focus]
+    db_path = state.get("experience_db", "")
+    if db_path:
+        from agent import experience
+
+        s_hints, a_hints = experience.retrieve_experience(
+            db_path,
+            circuit_type=ctype,
+            tags=list(tags or []),
+            limit=2,
+        )
+        if s_hints:
+            text += "\n\n### 历史跨电路验证有效经验（可选参考）\n" + "\n".join(f"- {s}" for s in s_hints)
+        if a_hints:
+            text += "\n\n### 历史失败反模式警示（务必避开）\n" + "\n".join(f"- {a}" for a in a_hints)
     return text
 
 

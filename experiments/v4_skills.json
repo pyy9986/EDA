@@ -1,0 +1,55 @@
+{
+  "skills": [
+    {
+      "circuit_type": "seq",
+      "tags": [
+        "E"
+      ],
+      "strategy": "根因：候选把 SP 压成 2 位 ptr 且用 empty_f 表示空，FULL 在 push 后恒为 0、复位时 FULL 被清 0（基线复位不清 FULL），且 push 后 FULL 判断错误。最小修复：恢复 3 位 SP 语义（SP[2] 判空、SP==0 判满），复位仅置 SP/EMPTY",
+      "area_delta_pct": -42.28,
+      "depth_delta_pct": -12.5,
+      "wins": 1
+    },
+    {
+      "circuit_type": "seq",
+      "tags": [
+        "E"
+      ],
+      "strategy": "### 优化计划 / 最大瓶颈：`SP` 的 `+1/-1` 与 `FULL/EMPTY` 判断在 `if` 分支内重复译码，且 `SP[2]` 与 `SP==0` 的语义可统一为“3 位指针 + 空满标志单次生成”。",
+      "area_delta_pct": -56.29,
+      "depth_delta_pct": -18.75,
+      "wins": 1
+    },
+    {
+      "circuit_type": "seq",
+      "tags": [
+        "E",
+        "B"
+      ],
+      "strategy": "本轮聚焦方向 E 的“宽寄存器位宽裁剪”与“共享取反单元”：`dividend_save`/`divisor_save` 仅用 bit7 做符号判断，可裁为 1-bit；`divident_abs` 与 `result` 的 `~x+1` 取反链可复用同一组前缀 OR 逻辑，减少重复 XOR/OR",
+      "area_delta_pct": -4.46,
+      "depth_delta_pct": -21.25,
+      "wins": 1
+    },
+    {
+      "circuit_type": "seq",
+      "tags": [
+        "E"
+      ],
+      "strategy": "根因：候选在非 push/pop 周期将 dataOut 置为 4'hx，而基线在 Rst=0 时先赋 4'hx 再在 pop 时赋 stack_mem[SP]，但基线中 dataOut 在 push 分支不更新（保持 4'hx 赋值），实际差异在于基线 pop 时 dataOut 取的是**旧 S",
+      "area_delta_pct": -59.86,
+      "depth_delta_pct": -12.5,
+      "wins": 1
+    }
+  ],
+  "anti_patterns": [
+    {
+      "circuit_type": "comb",
+      "tags": [
+        "C"
+      ],
+      "lesson": "- 结论: **FAIL** | - 反例输入: a=0xdb67b40a, b=0x49a73f8",
+      "hits": 1
+    }
+  ]
+}

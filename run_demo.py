@@ -345,6 +345,9 @@ def main() -> None:
     child_env["IVERILOG_BIN"] = iverilog_bin
     child_env["VVP_BIN"] = vvp_bin
     child_env["DEMO_VERBOSE"] = "1" if ui.VERBOSE else "0"
+    child_env["EQUIV_TB"] = equiv_tb
+    if tb_file:
+        child_env["EQUIV_TB_FILE"] = tb_file
 
     log(ui.get("demo.tools_info"), yosys=yosys_bin, liberty=lib_file)
     log(ui.get("demo.case_info"), baseline=baseline, top=top, outdir=outdir)

@@ -261,7 +261,7 @@ def test_scenarios() -> None:
         )
 
         # 9. portfolio 2-way selection flow
-        print("\n=== [Test 9/9] portfolio_flow (2路正交探索择优) ===")
+        print("\n=== [Test 9/10] portfolio_flow (2路正交探索择优) ===")
         baseline9 = os.path.join(ROOT_DIR, "case", "case1", "rtl.v")
         init9: OptState = {
             "case_name": "case1",
@@ -292,8 +292,69 @@ def test_scenarios() -> None:
             f"equiv={st9['equiv_tb_source']}, calls={st9['llm_calls']}, history_modes={modes9}"
         )
 
+        # 10. v4 zero-token cross-layer local_opt + SEARCH/REPLACE + anti-hardcoding
+        print("\n=== [Test 10/10] v4_local_opt_and_patch (0-Token 跨层引擎 + 局部补丁 + 反硬编码) ===")
+        forbidden = [
+            "barrel_shifter", "fp_rounding", "fixed_point_subtractor", "div_16bit",
+            "verified_accu", "LIFObuffer", "verified_adder_64bit", "verified_radix2_div",
+            "case1", "case2", "case3", "case4", "case5", "case6", "case7", "case8",
+        ]
+        for rel in ("agent/local_opt.py", "agent/experience.py"):
+            src = open(os.path.join(ROOT_DIR, rel), encoding="utf-8").read()
+            for tok in forbidden:
+                assert not re.search(rf"\b{re.escape(tok)}\b", src, re.I), (
+                    f"Hardcoded identifier '{tok}' found in {rel}!"
+                )
+        # Patch unit tests
+        base_v = "module demo(input a, input b, output y);\n  wire t = a | b;\n  assign y = t;\nendmodule\n"
+        patch_resp = (
+            "计划：将或门改为与门。\n"
+            "<<<<<<< SEARCH\n"
+            "  wire t = a | b;\n"
+            "=======\n"
+            "  wire t = a & b;\n"
+            ">>>>>>> REPLACE\n"
+        )
+        ok_p, out_p, err_p = llm_client.apply_search_replace_safe(base_v, patch_resp, "demo")
+        assert ok_p and "a & b" in out_p, (ok_p, err_p, out_p)
+
+        # Fallback to full verilog block when no SEARCH/REPLACE marker
+        full_resp = "计划：完整输出。\n```verilog\n" + base_v + "```\n"
+        ok_f, out_f, err_f = llm_client.apply_search_replace_safe(base_v, full_resp, "demo")
+        assert ok_f and "module demo" in out_f, (ok_f, err_f, out_f)
+
+        # Real 0-token local_mode="full" on case1 and case3
+        for cname in ("case1", "case3"):
+            bp = os.path.join(ROOT_DIR, "case", cname, "rtl.v")
+            st_loc: OptState = {
+                "case_name": cname,
+                "baseline_path": bp,
+                "outdir": os.path.join(td, f"out_v4loc_{cname}"),
+                "work_dir": os.path.join(td, f"work_v4loc_{cname}"),
+                "equiv_tb_mode": "auto",
+                "enable_formal": True,
+                "local_mode": "full",
+                "max_rounds": 0,
+                "max_repairs": 0,
+                "patience": 2,
+                "max_total_tokens": 0,
+                "exp_tag": f"mock_v4loc_{cname}",
+                "strategy": "langgraph_v4",
+                "record_csv": False,
+                "start_time": time.time(),
+            }
+            res_loc = graph.run_single_case(st_loc)
+            assert res_loc["accepted"] and res_loc["total_tokens"] == 0, f"{cname} failed 0-token local opt: {res_loc}"
+            assert res_loc["best_area"] < res_loc["base_area"] and res_loc["best_depth"] <= res_loc["base_depth"]
+            assert res_loc["best_equiv"] == "PASS"
+            print(
+                f"  - {cname}: 0-Token area {res_loc['base_area']:.3f}->{res_loc['best_area']:.3f}, "
+                f"ltp {res_loc['base_depth']}->{res_loc['best_depth']}, equiv={res_loc['best_equiv']}"
+            )
+        print("[PASS] v4_local_opt_and_patch: 反硬编码 + SEARCH/REPLACE + 0-Token 跨层优化全通过！")
+
     print("\n========================================================")
-    print("全部 9 项 LangGraph v3 闭环验收测试通过（0 Token 消耗）！")
+    print("全部 10 项 LangGraph v4 闭环验收测试通过（0 Token 消耗）！")
     print("========================================================")
 
 

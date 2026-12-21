@@ -395,6 +395,28 @@ def is_near_best_candidate(
     return False, "near_no_improvement"
 
 
+def quick_syntax_check(rtl_file: str, timeout: int = 15) -> tuple[bool, str]:
+    """Fast (~50ms) `iverilog -g2012 -t null` syntax probe to fail fast before Yosys."""
+    iverilog_bin = tools.get("IVERILOG_BIN", "iverilog")
+    try:
+        proc = subprocess.run(
+            [iverilog_bin, "-g2012", "-t", "null", os.path.abspath(rtl_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return True, ""
+    except subprocess.TimeoutExpired:
+        return False, f"iverilog syntax check timed out after {timeout}s"
+    if proc.returncode != 0:
+        err = (proc.stdout + "\n" + proc.stderr).strip()
+        return False, err[:700]
+    return True, ""
+
+
 def summarize_error_note(stage: str, err: str, max_chars: int = 160) -> str:
     """Extract the highest-signal 1-2 lines from synthesis/equivalence failures."""
     lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]

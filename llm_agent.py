@@ -316,6 +316,108 @@ def extract_verilog(text: str, top: str) -> str:
 # ============================================================================
 
 
+def run_v4e_pipeline(args) -> None:
+    """运行消融综合得分最高的 v4e_hybrid_compact 优化流水线（延迟导入避免循环依赖）。"""
+    import time
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+
+    from agent import graph as opt_graph  # noqa: PLC0415
+
+    baseline_path = os.path.abspath(args.baseline)
+    out_path = os.path.abspath(args.out)
+    out_dir = os.path.dirname(out_path)
+    os.makedirs(out_dir, exist_ok=True)
+
+    work_dir = os.path.join(out_dir, "_agent_work")
+    agent_outdir = os.path.join(work_dir, "agent_out")
+    os.makedirs(agent_outdir, exist_ok=True)
+
+    equiv_tb_mode = (args.equiv_tb or os.environ.get("EQUIV_TB", "file")).strip()
+    if equiv_tb_mode not in ("file", "auto", "llm", "skip"):
+        equiv_tb_mode = "file"
+    tb_file = os.environ.get("EQUIV_TB_FILE", "")
+
+    if args.mock:
+        exp_db = ""
+    elif args.experience_db is not None:
+        exp_db = args.experience_db
+    else:
+        default_db = os.path.join(script_dir, "experiments", "v4_skills.json")
+        exp_db = default_db if os.path.isfile(default_db) else ""
+
+    case_name = os.path.basename(os.path.dirname(baseline_path)) or args.top or "design"
+    init_state = {
+        "case_name": case_name,
+        "baseline_path": baseline_path,
+        "top": args.top,
+        "outdir": agent_outdir,
+        "work_dir": work_dir,
+        "tb_file": tb_file,
+        "equiv_tb_mode": equiv_tb_mode,
+        "env_file": args.env_file,
+        "backend": args.backend,
+        "model_override": "",
+        "exp_tag": "demo_v4e",
+        "strategy": "langgraph_v4",
+        "max_rounds": int(args.max_rounds),
+        "max_repairs": int(args.max_repairs),
+        "patience": 2,
+        "max_total_tokens": 30000,
+        "temperature": 0.2,
+        "llm_timeout": int(args.timeout),
+        "eda_timeout": 120,
+        "mock_mode": args.mock,
+        "enable_portfolio": False,
+        "enable_formal": True,
+        "formal_timeout": 12,
+        "local_mode": args.local_mode,
+        "experience_db": exp_db,
+        "record_csv": False,
+        "start_time": time.time(),
+    }
+
+    log(
+        f"启动主流程优化引擎 v4e_hybrid_compact "
+        f"(local_mode={args.local_mode}, max_rounds={args.max_rounds}, max_repairs={args.max_repairs}, "
+        f"equiv_tb={equiv_tb_mode}, skills={'on' if exp_db else 'off'}) ..."
+    )
+    final_state = opt_graph.run_single_case(init_state)
+
+    best_rtl = (final_state.get("best_rtl") or "").strip()
+    if not best_rtl:
+        best_rtl = open(baseline_path, encoding="utf-8", errors="replace").read().strip()
+
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(best_rtl + "\n")
+
+    if args.raw:
+        raw_path = os.path.abspath(args.raw)
+        os.makedirs(os.path.dirname(raw_path), exist_ok=True)
+        parts = []
+        rep_txt = (final_state.get("report_text") or "").strip()
+        if rep_txt:
+            parts.append(rep_txt)
+        last_raw = (final_state.get("last_raw_response") or "").strip()
+        if last_raw:
+            parts.append("\n---\n\n## 末轮 LLM 原始响应\n\n" + last_raw)
+        with open(raw_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(parts) + "\n")
+
+    ba = float(final_state.get("base_area") or 0.0)
+    oa = float(final_state.get("best_area") or 0.0)
+    pct = ((oa - ba) / ba * 100.0) if ba > 0 else 0.0
+    log(
+        f"v4e 完成: accepted={final_state.get('accepted')}, "
+        f"area {ba:.3f}->{oa:.3f} ({pct:+.2f}%), "
+        f"ltp {final_state.get('base_depth')}->{final_state.get('best_depth')}, "
+        f"tokens={final_state.get('total_tokens', 0)}"
+    )
+    log(ui.get("llm.written"), out=args.out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=ui.get("llm.cli.description"))
     ap.add_argument("--baseline", required=True, help=ui.get("llm.cli.baseline"))
@@ -327,7 +429,21 @@ def main():
     ap.add_argument("--backend", default="", choices=["", BACKEND_CLAUDE, BACKEND_CUSTOM],
                     help=ui.get("llm.cli.backend"))
     ap.add_argument("--timeout", type=int, default=300, help=ui.get("llm.cli.timeout"))
+    ap.add_argument("--legacy-single-shot", action="store_true",
+                    help="回退原始单轮直出 LLM 模式（默认运行 v4e_hybrid_compact）")
+    ap.add_argument("--local-mode", default="full", choices=["none", "src", "rtlil", "abc", "full"],
+                    help="0-Token 本地跨层优化模式（默认 full）")
+    ap.add_argument("--max-rounds", type=int, default=2, help="最大主优化轮数（默认 2）")
+    ap.add_argument("--max-repairs", type=int, default=1, help="单轮最大自修复次数（默认 1）")
+    ap.add_argument("--experience-db", default=None,
+                    help="经验库 JSON 路径（默认自动加载 experiments/v4_skills.json；传空串可禁用）")
+    ap.add_argument("--equiv-tb", default="", help="等价验证激励模式（默认读 EQUIV_TB 或 file）")
+    ap.add_argument("--mock", default="", help="零成本 Mock 测试模式")
     args = ap.parse_args()
+
+    if not args.legacy_single_shot:
+        run_v4e_pipeline(args)
+        return
 
     cfg = resolve_config(args.env_file, backend=args.backend)
     cfg["timeout"] = args.timeout

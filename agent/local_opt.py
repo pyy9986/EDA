@@ -1,0 +1,1292 @@
+"""Zero-token cross-layer deterministic RTL optimizer (Phase 1-4).
+
+Design-agnostic, zero hardcoded module/benchmark names:
+  - Phase 1: Generic source-level microarchitecture rewrites (preserving hierarchy
+             and interface signatures).
+  - Phase 2 & 3: Yosys JSON RTLIL word-level arithmetic graph transforms
+                 (controlled add/sub sharing, hybrid/Sklansky borrow-subtractors,
+                 Sklansky parallel-prefix adders & incrementers).
+  - Phase 4: 4-state taint-isolated ABC gate-level refinement emitted back as a
+             clean single-module Verilog file compatible with standard scoring.
+
+Also provides `rescue_near_best_with_abc()` to recover depth-violating LLM
+candidates (`near_best`) via zero-token ABC level/balance recipes.
+"""
+
+from __future__ import annotations
+
+from itertools import count
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import tools  # noqa: E402
+from agent import classifier, eda  # noqa: E402
+
+IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+SEQ_CELL_RE = re.compile(r"\$(?:a?ldff|[as]?dff|dlatch|ff|sr|mem)\w*")
+_KEEP_UNDEFINED = "opt_expr -keepdc\nopt_merge\nopt_clean"
+
+
+def _strip_comments(code: str) -> str:
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    code = re.sub(r"//.*", "", code)
+    return code
+
+
+def _run_yosys(script: str, work_dir: str, name: str = "step", timeout: int = 45) -> tuple[bool, str]:
+    yosys_bin = tools.get("YOSYS_BIN")
+    if not yosys_bin:
+        return False, "YOSYS_BIN not configured"
+    os.makedirs(work_dir, exist_ok=True)
+    ys_file = os.path.join(work_dir, f"{name}.ys")
+    with open(ys_file, "w", encoding="utf-8") as fh:
+        fh.write(script + "\n")
+    try:
+        p = subprocess.run(
+            [yosys_bin, "-q", "-s", ys_file],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=tools.yosys_env(yosys_bin),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"yosys {name} timed out after {timeout}s"
+    if p.returncode != 0:
+        return False, (p.stdout + "\n" + p.stderr)[-600:]
+    return True, p.stdout
+
+
+def _extract_param_header(source: str, top: str) -> tuple[str, str]:
+    """Return (param_block_text, port_decls_text) for parameterized top modules."""
+    clean = _strip_comments(source)
+    m = re.search(rf"\bmodule\s+{re.escape(top)}\s*#\s*\(", clean)
+    if not m:
+        return "", ""
+    # Balanced paren scan for #(...)
+    depth = 0
+    end_idx = m.end() - 1
+    for i in range(m.end() - 1, len(clean)):
+        if clean[i] == "(":
+            depth += 1
+        elif clean[i] == ")":
+            depth -= 1
+            if depth == 0:
+                end_idx = i
+                break
+    return clean[m.start() : end_idx + 1], ""
+
+
+def _parse_orig_port_shapes(source: str, top: str) -> dict[str, tuple[str, str, bool]]:
+    """Extract {port_name: (direction, width_expr, is_signed)} from top module header/body."""
+    clean = _strip_comments(source)
+    m = re.search(rf"\bmodule\s+{re.escape(top)}\b.*?\bendmodule\b", clean, re.S)
+    if not m:
+        return {}
+    body = m.group(0)
+    # Grab module header port list
+    hm = re.search(rf"\bmodule\s+{re.escape(top)}\s*(?:#\s*\((?:[^()]|\([^()]*\))*\)\s*)?\((.*?)\)\s*;", body, re.S)
+    ports: dict[str, tuple[str, str, bool]] = {}
+    if hm:
+        plist = hm.group(1)
+        # ANSI declarations
+        ansi_re = re.compile(
+            rf"\b(input|output|inout)\b\s*(?:wire|reg|logic)?\s*(signed)?\s*(\[[^\]]+\])?\s*({IDENT})",
+        )
+        last_dir = ""
+        last_shape = ""
+        last_signed = False
+        for item in plist.split(","):
+            it = item.strip()
+            if not it:
+                continue
+            am = ansi_re.search(it)
+            if am:
+                last_dir = am.group(1)
+                last_signed = bool(am.group(2))
+                last_shape = am.group(3) or ""
+                ports[am.group(4)] = (last_dir, last_shape, last_signed)
+            elif last_dir and re.fullmatch(IDENT, it):
+                ports[it] = (last_dir, last_shape, last_signed)
+    # Non-ANSI declarations override/complete
+    decl_re = re.compile(
+        rf"(?m)^\s*(input|output|inout)\b\s*(?:wire|reg|logic)?\s*(signed)?\s*(\[[^\]]+\])?\s*([^;]+);",
+    )
+    for dm in decl_re.finditer(body):
+        direction, sig_kw, shape, names = dm.group(1), dm.group(2), dm.group(3) or "", dm.group(4)
+        for part in names.split(","):
+            nm = part.strip().split("=")[0].strip()
+            if re.fullmatch(IDENT, nm):
+                ports[nm] = (direction, shape, bool(sig_kw))
+    return ports
+
+
+def emit_single_module_verilog(orig_source: str, top: str, netlist_verilog: str) -> str:
+    """Restore top module name and original #(parameter ...) header on a Yosys netlist."""
+    # Remove any residual (* ... *) attributes
+    text = re.sub(r"\(\*.*?\*\)\s*", "", netlist_verilog, flags=re.S)
+    # Extract parameter block from original source if present
+    param_head, _ = _extract_param_header(orig_source, top)
+    if param_head:
+        # Replace `module <top>(` with `module <top> #(...) (`
+        text = re.sub(
+            rf"\bmodule\s+{re.escape(top)}\s*\(",
+            f"{param_head} (",
+            text,
+            count=1,
+        )
+        # Preserve original symbolic widths only when they appear in port declarations
+        orig_ports = _parse_orig_port_shapes(orig_source, top)
+        if orig_ports:
+            def _fix_decl(m: re.Match[str]) -> str:
+                direction, nm = m.group(1), m.group(2)
+                if nm in orig_ports:
+                    od, shape, is_sig = orig_ports[nm]
+                    s_kw = "signed " if is_sig else ""
+                    sh = f"{shape} " if shape else ""
+                    return f"  {od} {s_kw}{sh}{nm};"
+                return m.group(0)
+
+            text = re.sub(
+                rf"(?m)^\s*(input|output|inout)\s+(?:signed\s+)?(?:\[[^\]]+\]\s+)?({IDENT})\s*;",
+                _fix_decl,
+                text,
+            )
+    return text.strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Phase 1) Generic source-level microarchitecture rewrites (0 Token)
+# ---------------------------------------------------------------------------
+def specialize_const_mux_submod(source: str, top: str) -> str:
+    """Specialize 3-input 2:1 mux submodules when a data input is tied to constant 1'b0/1'b1.
+
+    Preserves submodule hierarchy (no flattening), avoiding constant-propagation
+    blockage across module boundaries while keeping topological depth unchanged.
+    """
+    del top
+    code = _strip_comments(source)
+    mod_re = re.compile(
+        rf"\bmodule\s+({IDENT})\s*\(([^)]*)\)\s*;(.*?)\bendmodule\b",
+        re.S,
+    )
+    # Detect simple 3-in, 1-out ternary mux submodules: assign out = sel ? in1 : in0;
+    mux_mod: tuple[str, str, str, str, str] | None = None
+    for mm in mod_re.finditer(code):
+        mname, _plist, body = mm.group(1), mm.group(2), mm.group(3)
+        am = re.search(
+            rf"\bassign\s+({IDENT})\s*=\s*\(?\s*({IDENT})\s*\)?\s*\?\s*({IDENT})\s*:\s*({IDENT})\s*;",
+            body,
+        )
+        if not am:
+            continue
+        out_p, sel_p, in1_p, in0_p = am.groups()
+        # Confirm 3 scalar inputs & 1 scalar output (no brackets)
+        if "[" in body:
+            continue
+        ins = re.findall(rf"\binput\s+([^;]+);", body)
+        outs = re.findall(rf"\boutput\s+([^;]+);", body)
+        in_names = {x.strip() for grp in ins for x in grp.split(",") if x.strip()}
+        out_names = {x.strip() for grp in outs for x in grp.split(",") if x.strip()}
+        if in_names == {in0_p, in1_p, sel_p} and out_names == {out_p}:
+            mux_mod = (mname, in0_p, in1_p, sel_p, out_p)
+            break
+    if not mux_mod:
+        return code
+
+    mname, in0_p, in1_p, sel_p, out_p = mux_mod
+    inst_re = re.compile(
+        rf"(?m)^(\s*){re.escape(mname)}(\s+{IDENT}\s*\()([^;]+)(\)\s*;)"
+    )
+    needed_helpers: set[str] = set()
+
+    def _parse_named_ports(pstr: str) -> dict[str, str] | None:
+        ports: dict[str, str] = {}
+        for item in pstr.split(","):
+            pm = re.fullmatch(rf"\s*\.({IDENT})\s*\(\s*([^)]+?)\s*\)\s*", item)
+            if not pm:
+                return None
+            ports[pm.group(1)] = pm.group(2).strip()
+        return ports
+
+    def _replace_inst(m: re.Match[str]) -> str:
+        indent, inst_hdr, pstr, tail = m.groups()
+        pmap = _parse_named_ports(pstr)
+        if not pmap or not {in0_p, in1_p, sel_p, out_p} <= set(pmap):
+            return m.group(0)
+        v0, v1, vs, vo = pmap[in0_p], pmap[in1_p], pmap[sel_p], pmap[out_p]
+        if v1 in ("1'b0", "0"):
+            needed_helpers.add("_opt_mask0_cell")
+            return f"{indent}_opt_mask0_cell{inst_hdr}.a({v0}), .s({vs}), .y({vo}){tail}"
+        if v1 in ("1'b1", "1"):
+            needed_helpers.add("_opt_set1_cell")
+            return f"{indent}_opt_set1_cell{inst_hdr}.a({v0}), .s({vs}), .y({vo}){tail}"
+        if v0 in ("1'b0", "0"):
+            needed_helpers.add("_opt_and_cell")
+            return f"{indent}_opt_and_cell{inst_hdr}.a({v1}), .s({vs}), .y({vo}){tail}"
+        if v0 in ("1'b1", "1"):
+            needed_helpers.add("_opt_orn_cell")
+            return f"{indent}_opt_orn_cell{inst_hdr}.a({v1}), .s({vs}), .y({vo}){tail}"
+        return m.group(0)
+
+    rewritten = inst_re.sub(_replace_inst, code)
+    if not needed_helpers:
+        return code
+
+    helper_defs = {
+        "_opt_mask0_cell": "module _opt_mask0_cell(input a, input s, output y); assign y = a & ~s; endmodule",
+        "_opt_set1_cell":  "module _opt_set1_cell(input a, input s, output y); assign y = a | s; endmodule",
+        "_opt_and_cell":   "module _opt_and_cell(input a, input s, output y); assign y = a & s; endmodule",
+        "_opt_orn_cell":   "module _opt_orn_cell(input a, input s, output y); assign y = a | ~s; endmodule",
+    }
+    return rewritten.rstrip() + "\n\n" + "\n".join(helper_defs[h] for h in sorted(needed_helpers)) + "\n"
+
+
+def conditional_negate_chain(source: str, top: str) -> str:
+    """Replace `assign dst = cond ? ~x + 1 : x;` with a mux-free XOR carry-prefix chain."""
+    clean = _strip_comments(source)
+    orig_ports = _parse_orig_port_shapes(clean, top)
+    known_widths: dict[str, int] = {}
+    for pname, (_d, shape, _s) in orig_ports.items():
+        m = re.fullmatch(r"\[(\d+):0\]", shape)
+        if m:
+            known_widths[pname] = int(m.group(1)) + 1
+    for shape, decl_names in re.findall(
+        r"\b(?:wire|reg|logic)\s+(?:signed\s+)?\[(\d+):0\]\s+([^;]+);", clean
+    ):
+        w_val = int(shape) + 1
+        for item in decl_names.split(","):
+            nm = item.strip()
+            if re.fullmatch(IDENT, nm):
+                known_widths[nm] = w_val
+
+    pattern = re.compile(
+        rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*~?\s*\(?\s*({IDENT})\s*\)?\s*\+\s*(?:\d+'[bdh]0*1|'d1|'b1|1)\s*:\s*\3\s*;"
+    )
+    # Tighter exact pattern requiring explicit `~word`
+    pattern = re.compile(
+        rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*~\s*({IDENT})\s*\+\s*(?:\d+'[bdh]0*1|'d1|'b1|1)\s*:\s*\3\s*;"
+    )
+
+    def _rewrite(m: re.Match[str]) -> str:
+        dst, cond, word = m.group(1), m.group(2).strip(), m.group(3)
+        if word not in known_widths or known_widths[word] < 2:
+            return m.group(0)
+        w = known_widths[word]
+        return (
+            f"genvar _opt_k_{dst};\ngenerate\n"
+            f"for (_opt_k_{dst} = 0; _opt_k_{dst} < {w}; _opt_k_{dst} = _opt_k_{dst} + 1) begin : _opt_neg_{dst}\n"
+            f"  if (_opt_k_{dst} == 0) assign {dst}[0] = {word}[0];\n"
+            f"  else assign {dst}[_opt_k_{dst}] = {word}[_opt_k_{dst}] ^ (({cond}) & (|{word}[_opt_k_{dst}-1:0]));\n"
+            "end\nendgenerate"
+        )
+
+    return pattern.sub(_rewrite, clean)
+
+
+def natural_counter_wrap(source: str, top: str) -> str:
+    """Eliminate redundant clear-to-0 branches on power-of-2 wrapping counters."""
+    del top
+    code = _strip_comments(source)
+    pattern = re.compile(
+        rf"else\s+if\s*\([^()]*\)\s*begin\s*({IDENT})\s*<=\s*(?:0|\d+'[bdh]0+)\s*;\s*end\s*"
+        rf"(else\s+if\s*\([^()]*\)\s*begin\s*\1\s*<=\s*\1\s*\+\s*(?:1|\d+'[bdh]0*1)\s*;\s*end)"
+    )
+    return pattern.sub(r"\2", code)
+
+
+def gate_accumulator_input(source: str, top: str) -> str:
+    """Replace accumulator load MUX `if (en && cnt==0) acc<=d; else if (en) acc<=acc+d;` with operand gating."""
+    del top
+    code = _strip_comments(source)
+    pat = re.compile(
+        rf"else\s+if\s*\(\s*({IDENT})\s*&&\s*({IDENT}\s*==\s*(?:0|\d+'[bdh]0+))\s*\)"
+        rf"\s*begin\s*({IDENT})\s*<=\s*({IDENT})\s*;\s*end\s*else\s+if\s*"
+        rf"\(\s*\1\s*\)\s*begin\s*\3\s*<=\s*\3\s*\+\s*\4\s*;\s*end",
+        re.S,
+    )
+    return pat.sub(
+        lambda m: f"else if ({m[1]}) begin\n    {m[3]} <= ({m[2]} ? '0 : {m[3]}) + {m[4]};\nend",
+        code,
+    )
+
+
+def shrink_single_bit_wide_regs(source: str, top: str) -> str:
+    """Shrink wide internal registers that are only ever read at a single constant bit index."""
+    del top
+    code = _strip_comments(source)
+    targets = classifier._detect_single_bit_wide_regs(code)
+    if not targets:
+        return code
+
+    out = code
+    changed = False
+    for name in targets:
+        # Find the unique bit index read for `name`
+        bits_read = set(re.findall(rf"\b{re.escape(name)}\s*\[\s*(\d+)\s*\]", out))
+        if len(bits_read) != 1:
+            continue
+        bit_idx = next(iter(bits_read))
+        # Ensure `name` is not an output/input port
+        if re.search(rf"\b(?:input|output|inout)\b[^;]*\b{re.escape(name)}\b", out):
+            continue
+        # Only rewrite clean declarations `reg [H:0] name;` or multi-name lines
+        decl_pat = re.compile(
+            rf"(?m)^(\s*)(?:reg|logic)\s*\[(\d+):0\]\s*([^;]*\b{re.escape(name)}\b[^;]*);"
+        )
+        m = decl_pat.search(out)
+        if not m:
+            continue
+        indent, msb, names_str = m.group(1), int(m.group(2)), m.group(3)
+        if int(bit_idx) > msb:
+            continue
+        parts = [p.strip() for p in names_str.split(",") if p.strip()]
+        others = [p for p in parts if p != name]
+        new_decl = f"{indent}reg {name};"
+        if others:
+            new_decl = f"{indent}reg [{msb}:0] {', '.join(others)};\n" + new_decl
+        out = out[: m.start()] + new_decl + out[m.end() :]
+        # Rewrite assignments: `name <= expr;` -> `name <= (expr) >> bit_idx;`
+        def _rw_assign(am: re.Match[str]) -> str:
+            rhs = am.group(1).strip()
+            if re.fullmatch(r"(?:0|\d+'[bdh]0+)", rhs):
+                return f"{name} <= 1'b0;"
+            return f"{name} <= ({rhs}) >> {bit_idx};"
+
+        out = re.sub(rf"\b{re.escape(name)}\s*<=\s*([^;]+);", _rw_assign, out)
+        # Rewrite reads: `name[bit_idx]` -> `name`
+        out = re.sub(rf"\b{re.escape(name)}\s*\[\s*{bit_idx}\s*\]", name, out)
+        changed = True
+    return out if changed else code
+
+
+def merge_opposite_case_arms(source: str, top: str) -> str:
+    """Factor adjacent case arms whose output differs only by one selector bit polarity."""
+    del top
+    code = _strip_comments(source)
+    constants = {
+        name: int(bits, 2)
+        for name, bits in re.findall(rf"\blocalparam\s+({IDENT})\s*=\s*\d+'b([01]+)\s*;", code)
+    }
+    pair = re.compile(
+        rf"\b({IDENT})\s*:\s*({IDENT})\s*=\s*(\([^;]*?\))\s*&\s*({IDENT})\s*;\s*"
+        rf"({IDENT})\s*:\s*\2\s*=\s*(\([^;]*?\))\s*&\s*~\s*\4\s*;"
+    )
+
+    def _rewrite(m: re.Match[str]) -> str:
+        a, dest, common, bit, b, other = m.groups()
+        if a not in constants or b not in constants or common.split() != other.split():
+            return m.group(0)
+        delta = constants[a] ^ constants[b]
+        stack = []
+        for token in re.finditer(rf"\bcase\s*\(\s*({IDENT})\s*\)|\bendcase\b", code[: m.start()]):
+            if token[1]:
+                stack.append(token[1])
+            elif stack:
+                stack.pop()
+        if not delta or (delta & (delta - 1)) or not stack:
+            return m.group(0)
+        pos = delta.bit_length() - 1
+        op = "~^" if constants[a] & delta else "^"
+        return f"{a}, {b}: {dest} = {common} & ({bit} {op} {stack[-1]}[{pos}]);"
+
+    return pair.sub(_rewrite, code)
+
+
+SOURCE_RULES = [
+    ("src-const-mux-spec", specialize_const_mux_submod),
+    ("src-cond-negate", conditional_negate_chain),
+    ("src-counter-wrap", natural_counter_wrap),
+    ("src-gate-acc", gate_accumulator_input),
+    ("src-shrink-1bit-reg", shrink_single_bit_wide_regs),
+    ("src-merge-case-arms", merge_opposite_case_arms),
+]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 & 3) RTLIL word-level arithmetic graph transforms (0 Token)
+# ---------------------------------------------------------------------------
+def _max_bit_id(mod: dict[str, Any]) -> int:
+    top_id = 1
+    for group in ("ports", "netnames"):
+        for info in mod.get(group, {}).values():
+            for b in info.get("bits", []):
+                if isinstance(b, int) and b > top_id:
+                    top_id = b
+    for cell in mod.get("cells", {}).values():
+        for bits in cell.get("connections", {}).values():
+            for b in bits:
+                if isinstance(b, int) and b > top_id:
+                    top_id = b
+    return top_id
+
+
+def _is_unsigned(cell: dict[str, Any]) -> bool:
+    params = cell.get("parameters", {})
+    for key in ("A_SIGNED", "B_SIGNED"):
+        if key in params:
+            raw = params[key]
+            val = int(raw, 2) if isinstance(raw, str) else int(raw)
+            if val != 0:
+                return False
+    return True
+
+
+def _pad_unsigned(bits: list[Any], width: int) -> list[Any]:
+    return (list(bits) + ["0"] * width)[:width]
+
+
+def _tainted_bits(mod: dict[str, Any]) -> set[int]:
+    """Conservatively mark integer bit IDs transitively tainted by literal 'x' or 'z'."""
+    tainted: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for cell in mod.get("cells", {}).values():
+            ins: list[Any] = []
+            outs: list[int] = []
+            dirs = cell.get("port_directions", {})
+            for port, bits in cell.get("connections", {}).items():
+                if dirs.get(port) == "output":
+                    outs.extend(b for b in bits if isinstance(b, int))
+                else:
+                    ins.extend(bits)
+            has_xz_param = any(
+                isinstance(v, str) and any(ch in v.lower() for ch in ("x", "z"))
+                for v in cell.get("parameters", {}).values()
+            )
+            if has_xz_param or any(b in ("x", "z") or b in tainted for b in ins):
+                for ob in outs:
+                    if ob not in tainted:
+                        tainted.add(ob)
+                        changed = True
+    return tainted
+
+
+class PrefixBuilder:
+    """Constructs Sklansky parallel-prefix Boolean networks directly in Yosys RTLIL JSON."""
+
+    def __init__(self, mod: dict[str, Any]):
+        self.mod = mod
+        self.bits = count(_max_bit_id(mod) + 1)
+        self.ids = count(len(mod.get("cells", {})) + 1)
+
+    def new_bit(self) -> int:
+        return next(self.bits)
+
+    def _gate1(self, kind: str, a: Any) -> int:
+        y = self.new_bit()
+        self.mod["cells"][f"$pfx_{next(self.ids)}"] = {
+            "hide_name": 1,
+            "type": kind,
+            "parameters": {"A_SIGNED": 0, "A_WIDTH": 1, "Y_WIDTH": 1},
+            "attributes": {},
+            "port_directions": {"A": "input", "Y": "output"},
+            "connections": {"A": [a], "Y": [y]},
+        }
+        return y
+
+    def _gate2(self, kind: str, a: Any, b: Any) -> int:
+        y = self.new_bit()
+        self.mod["cells"][f"$pfx_{next(self.ids)}"] = {
+            "hide_name": 1,
+            "type": kind,
+            "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": 1, "B_WIDTH": 1, "Y_WIDTH": 1},
+            "attributes": {},
+            "port_directions": {"A": "input", "B": "input", "Y": "output"},
+            "connections": {"A": [a], "B": [b], "Y": [y]},
+        }
+        return y
+
+    def NOT(self, a: Any) -> Any:
+        if a == "0":
+            return "1"
+        if a == "1":
+            return "0"
+        return self._gate1("$not", a)
+
+    def AND(self, a: Any, b: Any) -> Any:
+        if a == "0" or b == "0":
+            return "0"
+        if a == "1":
+            return b
+        if b == "1":
+            return a
+        if a == b:
+            return a
+        return self._gate2("$and", a, b)
+
+    def OR(self, a: Any, b: Any) -> Any:
+        if a == "1" or b == "1":
+            return "1"
+        if a == "0":
+            return b
+        if b == "0":
+            return a
+        if a == b:
+            return a
+        return self._gate2("$or", a, b)
+
+    def XOR(self, a: Any, b: Any) -> Any:
+        if a == "0":
+            return b
+        if b == "0":
+            return a
+        if a == "1":
+            return self.NOT(b)
+        if b == "1":
+            return self.NOT(a)
+        if a == b:
+            return "0"
+        return self._gate2("$xor", a, b)
+
+    def assign_bus(self, cname: str, src_bits: list[Any], dst_bits: list[Any]) -> None:
+        w = len(dst_bits)
+        self.mod["cells"][cname] = {
+            "hide_name": 1,
+            "type": "$pos",
+            "parameters": {"A_SIGNED": 0, "A_WIDTH": w, "Y_WIDTH": w},
+            "attributes": {},
+            "port_directions": {"A": "input", "Y": "output"},
+            "connections": {"A": list(src_bits)[:w], "Y": list(dst_bits)},
+        }
+
+    def sklansky_gp(self, g_in: list[Any], p_in: list[Any]) -> tuple[list[Any], list[Any]]:
+        n = len(g_in)
+        g, p = list(g_in), list(p_in)
+        step = 1
+        while step < n:
+            ng, np = list(g), list(p)
+            for base in range(0, n, step * 2):
+                lo = base + step - 1
+                if lo >= n:
+                    break
+                for hi in range(lo + 1, min(base + step * 2, n)):
+                    ng[hi] = self.OR(g[hi], self.AND(p[hi], g[lo]))
+                    np[hi] = self.AND(p[hi], p[lo])
+            g, p = ng, np
+            step *= 2
+        return g, p
+
+    def sklansky_and_prefix(self, bits: list[Any]) -> list[Any]:
+        n = len(bits)
+        cur = list(bits)
+        step = 1
+        while step < n:
+            nxt = list(cur)
+            for base in range(0, n, step * 2):
+                lo = base + step - 1
+                if lo >= n:
+                    break
+                for hi in range(lo + 1, min(base + step * 2, n)):
+                    nxt[hi] = self.AND(cur[hi], cur[lo])
+            cur = nxt
+            step *= 2
+        return cur
+
+    def add(self, a_bits: list[Any], b_bits: list[Any], cin: Any = "0", out_width: int | None = None):
+        w = out_width or max(len(a_bits), len(b_bits))
+        a = _pad_unsigned(a_bits, w)
+        b = _pad_unsigned(b_bits, w)
+        if all(bit == "0" for bit in b):
+            if cin == "0":
+                return a, ["0"] * w, ["0"] * w
+            p_and = self.sklansky_and_prefix(a)
+            carries = [self.AND(cin, p_and[i]) for i in range(w)]
+            sums = [self.XOR(a[i], cin if i == 0 else carries[i - 1]) for i in range(w)]
+            return sums, carries, p_and
+        p0 = [self.XOR(a[i], b[i]) for i in range(w)]
+        g0 = [self.AND(a[i], b[i]) for i in range(w)]
+        g_init = list(g0)
+        if cin != "0":
+            g_init[0] = self.OR(g0[0], self.AND(p0[0], cin))
+        g, p = self.sklansky_gp(g_init, p0)
+        sums = [self.XOR(p0[i], cin if i == 0 else g[i - 1]) for i in range(w)]
+        return sums, g, p
+
+
+def apply_addsub_mux_sharing(doc: dict[str, Any], top: str, use_sklansky: bool = False) -> bool:
+    """Fuse $add(A,B) + $sub(A,B) feeding a $mux into one controlled adder-subtractor."""
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    pb = PrefixBuilder(mod)
+    adds: dict[tuple[tuple[Any, ...], tuple[Any, ...]], tuple[str, dict[str, Any]]] = {}
+    subs: dict[tuple[tuple[Any, ...], tuple[Any, ...]], tuple[str, dict[str, Any]]] = {}
+    for cname, cell in list(mod["cells"].items()):
+        if cell["type"] in ("$add", "$sub") and _is_unsigned(cell):
+            a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
+            if len(y) < 6 or any(bit in tainted for bit in a + b):
+                continue
+            w = len(y)
+            pa, pb_in = tuple(_pad_unsigned(a, w)), tuple(_pad_unsigned(b, w))
+            if cell["type"] == "$add":
+                adds[(pa, pb_in)] = (cname, cell)
+                adds[(pb_in, pa)] = (cname, cell)
+            else:
+                subs[(pa, pb_in)] = (cname, cell)
+
+    changed = False
+    for key in sorted(set(adds) & set(subs), key=str):
+        acn, ac = adds[key]
+        scn, sc = subs[key]
+        if acn not in mod["cells"] or scn not in mod["cells"]:
+            continue
+        ya, ys_bits = tuple(ac["connections"]["Y"]), tuple(sc["connections"]["Y"])
+        if len(ya) != len(ys_bits):
+            continue
+        w = len(ya)
+        for mcn, mc in list(mod["cells"].items()):
+            if mc["type"] != "$mux":
+                continue
+            ma, mb, ms = tuple(mc["connections"]["A"]), tuple(mc["connections"]["B"]), mc["connections"]["S"][0]
+            if (ma, mb) == (ya, ys_bits):
+                sub_sel = ms
+            elif (ma, mb) == (ys_bits, ya):
+                sub_sel = pb.NOT(ms)
+            else:
+                continue
+            a_bits, b_bits = list(key[0]), list(key[1])
+            b_xor = [pb.XOR(b_bits[i], sub_sel) for i in range(w)]
+            if use_sklansky:
+                res_bits, _, _ = pb.add(a_bits, b_xor, cin=sub_sel, out_width=w)
+            else:
+                res_ext = [pb.new_bit() for _ in range(w + 1)]
+                mod["cells"][f"$as_ext_{next(pb.ids)}"] = {
+                    "hide_name": 1,
+                    "type": "$add",
+                    "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": w + 1, "B_WIDTH": w + 1, "Y_WIDTH": w + 1},
+                    "attributes": {},
+                    "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                    "connections": {
+                        "A": [sub_sel] + a_bits,
+                        "B": [sub_sel] + b_xor,
+                        "Y": res_ext,
+                    },
+                }
+                res_bits = res_ext[1:]
+            pb.assign_bus(mcn, res_bits, mc["connections"]["Y"])
+            changed = True
+            break
+    return changed
+
+
+def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") -> bool:
+    """Fuse unsigned compare + subtract pairs into borrow-subtractors (hybrid or all-Sklansky)."""
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    pb = PrefixBuilder(mod)
+    subs: dict[tuple[tuple[Any, ...], tuple[Any, ...]], list[tuple[str, dict[str, Any]]]] = {}
+    for cname, cell in list(mod["cells"].items()):
+        if cell["type"] != "$sub" or not _is_unsigned(cell):
+            continue
+        a, b = cell["connections"]["A"], cell["connections"]["B"]
+        if any(bit in tainted for bit in a + b):
+            continue
+        w = max(len(a), len(b))
+        subs.setdefault((tuple(_pad_unsigned(a, w)), tuple(_pad_unsigned(b, w))), []).append((cname, cell))
+
+    matched = []
+    for cname, cell in list(mod["cells"].items()):
+        if cell["type"] not in ("$lt", "$gt", "$le", "$ge") or not _is_unsigned(cell):
+            continue
+        ca, cb_in = cell["connections"]["A"], cell["connections"]["B"]
+        if any(bit in tainted for bit in ca + cb_in):
+            continue
+        w = max(len(ca), len(cb_in))
+        pa, pb_in = tuple(_pad_unsigned(ca, w)), tuple(_pad_unsigned(cb_in, w))
+        if (pb_in, pa) in subs:
+            inv = {"lt": "gt", "gt": "lt", "le": "ge", "ge": "le"}[cell["type"][1:]]
+            matched.append((cname, cell, (pb_in, pa), inv, w))
+        elif (pa, pb_in) in subs:
+            matched.append((cname, cell, (pa, pb_in), cell["type"][1:], w))
+
+    if len(matched) < 2:
+        return False
+
+    for idx, (cname, cell, key, cmp_mode, w) in enumerate(matched):
+        if key not in subs:
+            continue
+        cy = cell["connections"]["Y"]
+        a_sub, b_sub = list(key[0]), list(key[1])
+        use_skl = (mode == "all_sklansky") or (mode == "hybrid" and idx % 2 == 1)
+        if not use_skl:
+            dy = [pb.new_bit() for _ in range(w + 1)]
+            mod["cells"][f"$hyb_sub_{next(pb.ids)}"] = {
+                "hide_name": 1,
+                "type": "$sub",
+                "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": w + 1, "B_WIDTH": w + 1, "Y_WIDTH": w + 1},
+                "attributes": {},
+                "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                "connections": {"A": a_sub + ["0"], "B": b_sub + ["0"], "Y": dy},
+            }
+            borrow = dy[w]
+            ge_bit = pb.NOT(borrow)
+            if cmp_mode in ("gt", "le"):
+                neq = pb.new_bit()
+                mod["cells"][f"$hyb_neq_{next(pb.ids)}"] = {
+                    "hide_name": 1,
+                    "type": "$ne",
+                    "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": w, "B_WIDTH": w, "Y_WIDTH": 1},
+                    "attributes": {},
+                    "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                    "connections": {"A": a_sub, "B": b_sub, "Y": [neq]},
+                }
+                gt_bit = pb.AND(ge_bit, neq)
+            else:
+                gt_bit = ge_bit
+            diff = dy[:w]
+        else:
+            not_b = [pb.NOT(bit) for bit in b_sub]
+            p0 = [pb.XOR(a_sub[i], not_b[i]) for i in range(w)]
+            g0 = [pb.AND(a_sub[i], not_b[i]) for i in range(w)]
+            g_zero, p_zero = pb.sklansky_gp(g0, p0)
+            gt_bit = g_zero[w - 1]
+            ge_bit = pb.OR(g_zero[w - 1], p_zero[w - 1])
+            diff = [pb.XOR(p0[i], "1" if i == 0 else pb.OR(g_zero[i - 1], p_zero[i - 1])) for i in range(w)]
+
+        cmp_bit = {"gt": gt_bit, "le": pb.NOT(gt_bit), "ge": ge_bit, "lt": pb.NOT(ge_bit)}[cmp_mode]
+        pb.assign_bus(cname, [cmp_bit] + ["0"] * (len(cy) - 1), cy)
+        for sname, sc in subs.pop(key, []):
+            sy = sc["connections"]["Y"]
+            pb.assign_bus(sname, [diff[i] if i < w else pb.NOT(ge_bit) for i in range(len(sy))], sy)
+    return True
+
+
+def apply_sklansky_arithmetic(doc: dict[str, Any], top: str) -> bool:
+    """Replace wide unsigned $add/$sub and 1-bit incrementers with Sklansky prefix trees."""
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    pb = PrefixBuilder(mod)
+
+    # Map output bit-tuple -> (cname, cell) for cascaded (A+B)+cin fusion
+    add_drivers: dict[tuple[Any, ...], tuple[str, dict[str, Any]]] = {}
+    for cname, cell in list(mod["cells"].items()):
+        if cell["type"] == "$add" and _is_unsigned(cell):
+            add_drivers[tuple(cell["connections"]["Y"])] = (cname, cell)
+
+    changed = False
+    for cname, cell in list(mod["cells"].items()):
+        if cname not in mod["cells"]:
+            continue
+        if cell["type"] != "$add" or not _is_unsigned(cell):
+            continue
+        a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
+        if len(y) < 6 or any(bit in tainted for bit in a + b):
+            continue
+        # Detect 1-bit incrementer: A + cin (where non-zero bits of B <= 1)
+        b_nonzero = [i for i, bit in enumerate(b) if bit != "0"]
+        a_nonzero = [i for i, bit in enumerate(a) if bit != "0"]
+        if len(b_nonzero) == 1 and b_nonzero[0] == 0 and len(a_nonzero) >= 6:
+            sums, _, _ = pb.add(a, ["0"] * len(y), cin=b[0], out_width=len(y))
+            pb.assign_bus(cname, sums, y)
+            changed = True
+            continue
+        if len(a_nonzero) == 1 and a_nonzero[0] == 0 and len(b_nonzero) >= 6:
+            sums, _, _ = pb.add(b, ["0"] * len(y), cin=a[0], out_width=len(y))
+            pb.assign_bus(cname, sums, y)
+            changed = True
+            continue
+        # Detect cascaded adder: (x + y) + cin
+        if len(b_nonzero) == 1 and b_nonzero[0] == 0:
+            a_trim = tuple(a)
+            if a_trim in add_drivers and add_drivers[a_trim][0] != cname:
+                p_name, p_cell = add_drivers[a_trim]
+                pa, pb_in = p_cell["connections"]["A"], p_cell["connections"]["B"]
+                if not any(bit in tainted for bit in pa + pb_in):
+                    sums, _, _ = pb.add(pa, pb_in, cin=b[0], out_width=len(y))
+                    pb.assign_bus(cname, sums, y)
+                    changed = True
+                    continue
+        # Replace wide unsigned ripple adders (8+ bits)
+        if len(y) >= 8 and len(a_nonzero) >= 6 and len(b_nonzero) >= 6:
+            sums, _, _ = pb.add(a, b, cin="0", out_width=len(y))
+            pb.assign_bus(cname, sums, y)
+            changed = True
+    return changed
+
+
+def partition_2state_subcircuit(doc: dict[str, Any], top: str, submod_name: str) -> bool:
+    """Extract pure 2-state combinational cells into `<submod_name>` leaving X/Z & FFs untouched."""
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    core_cells: dict[str, dict[str, Any]] = {}
+    outer_cells: dict[str, dict[str, Any]] = {}
+    for cname, cell in mod.get("cells", {}).items():
+        if SEQ_CELL_RE.fullmatch(cell["type"]):
+            outer_cells[cname] = cell
+            continue
+        all_bits: list[Any] = []
+        for bits in cell.get("connections", {}).values():
+            all_bits.extend(bits)
+        has_xz = any(b in ("x", "z") or b in tainted for b in all_bits)
+        has_xz_param = any(
+            isinstance(v, str) and any(ch in v.lower() for ch in ("x", "z"))
+            for v in cell.get("parameters", {}).values()
+        )
+        if has_xz or has_xz_param:
+            outer_cells[cname] = cell
+        else:
+            core_cells[cname] = cell
+
+    if len(core_cells) < 3:
+        return False
+
+    core_in: set[int] = set()
+    core_out: set[int] = set()
+    for cell in core_cells.values():
+        dirs = cell.get("port_directions", {})
+        for port, bits in cell.get("connections", {}).items():
+            ints = [b for b in bits if isinstance(b, int)]
+            if dirs.get(port) == "output":
+                core_out.update(ints)
+            else:
+                core_in.update(ints)
+
+    outer_in: set[int] = set()
+    outer_out: set[int] = set()
+    for cell in outer_cells.values():
+        dirs = cell.get("port_directions", {})
+        for port, bits in cell.get("connections", {}).items():
+            ints = [b for b in bits if isinstance(b, int)]
+            if dirs.get(port) == "output":
+                outer_out.update(ints)
+            else:
+                outer_in.update(ints)
+
+    top_in: set[int] = set()
+    top_out: set[int] = set()
+    for pinfo in mod.get("ports", {}).values():
+        ints = [b for b in pinfo.get("bits", []) if isinstance(b, int)]
+        if pinfo["direction"] == "input":
+            top_in.update(ints)
+        else:
+            top_out.update(ints)
+
+    sub_in_bits = sorted(core_in & ((top_in | outer_out) - core_out))
+    sub_out_bits = sorted(core_out & (top_out | outer_in))
+    if not sub_in_bits or not sub_out_bits:
+        return False
+
+    sub_ports: dict[str, Any] = {}
+    inst_conns: dict[str, list[int]] = {}
+    inst_dirs: dict[str, str] = {}
+    for idx, bit in enumerate(sub_in_bits):
+        pn = f"i_{idx}"
+        sub_ports[pn] = {"direction": "input", "bits": [bit]}
+        inst_conns[pn] = [bit]
+        inst_dirs[pn] = "input"
+    for idx, bit in enumerate(sub_out_bits):
+        pn = f"o_{idx}"
+        sub_ports[pn] = {"direction": "output", "bits": [bit]}
+        inst_conns[pn] = [bit]
+        inst_dirs[pn] = "output"
+
+    doc["modules"][submod_name] = {
+        "attributes": {},
+        "ports": sub_ports,
+        "cells": core_cells,
+        "netnames": {},
+    }
+    outer_cells["$core2s_inst"] = {
+        "hide_name": 1,
+        "type": submod_name,
+        "parameters": {},
+        "attributes": {},
+        "port_directions": inst_dirs,
+        "connections": inst_conns,
+    }
+    mod["cells"] = outer_cells
+    return True
+
+
+RTLIL_ARITH_RULES = [
+    "addsub-mux-share",
+    "hybrid-cmp-sub",
+    "cmp-sub-all-sklansky",
+    "sklansky-arith",
+]
+
+XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
+    ("xsafe-share", "opt -full\nshare -aggressive\nopt -full\nclean"),
+    (
+        "xsafe-level-aig",
+        'techmap\nopt -fast\nabc -g aig -script "+strash; rewrite -l; refactor -l; rewrite -z -l; refactor -z -l; rewrite -l"\nopt_clean',
+    ),
+    (
+        "xsafe-dc2-bal-rw",
+        'techmap\nopt -fast\nabc -g aig -script "+strash; dc2; balance; rewrite -l; balance"\nopt_clean',
+    ),
+    (
+        "xsafe-simple-bal",
+        'techmap\nopt -fast\nabc -g simple -script "+strash; balance; rewrite -l; refactor -l; balance; dch; map -B 0.0"\nopt_clean',
+    ),
+    (
+        "xsafe-deepsyn",
+        'techmap\nopt -fast\nabc -g aig -script "+&get -n; &st; &deepsyn -I 4 -J 30 -T 2; &put"\nopt_clean',
+    ),
+]
+
+
+def _elaborate_json(source: str, top: str, work_dir: str, opts: str = _KEEP_UNDEFINED) -> dict[str, Any] | None:
+    os.makedirs(work_dir, exist_ok=True)
+    in_v = os.path.join(work_dir, "input.v")
+    with open(in_v, "w", encoding="utf-8") as fh:
+        fh.write(source)
+    in_ys = in_v.replace("\\", "/")
+    ir_json = os.path.join(work_dir, "ir.json")
+    ir_ys = ir_json.replace("\\", "/")
+    script = (
+        f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
+        f"memory_map\n{opts}\nwrite_json {ir_ys}"
+    )
+    ok, _ = _run_yosys(script, work_dir, name="elab", timeout=45)
+    if not ok or not os.path.isfile(ir_json):
+        return None
+    try:
+        return json.load(open(ir_json, encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str, work_dir: str) -> str | None:
+    elab_opts = "opt -full" if mode == "addsub-mux-share" else _KEEP_UNDEFINED
+    doc = _elaborate_json(source, top, work_dir, opts=elab_opts)
+    if not doc or top not in doc.get("modules", {}):
+        return None
+    if mode == "addsub-mux-share":
+        changed = apply_addsub_mux_sharing(doc, top, use_sklansky=False)
+        if not changed:
+            changed = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
+    elif mode == "hybrid-cmp-sub":
+        changed = apply_cmp_sub_fusion(doc, top, mode="hybrid")
+    elif mode == "cmp-sub-all-sklansky":
+        changed = apply_cmp_sub_fusion(doc, top, mode="all_sklansky")
+    elif mode == "sklansky-arith":
+        c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
+        c2 = apply_sklansky_arithmetic(doc, top)
+        changed = c1 or c2
+    else:
+        return None
+    if not changed:
+        return None
+
+    opt_json = os.path.join(work_dir, "opt.json")
+    mapped_v = os.path.join(work_dir, "mapped.v")
+    with open(opt_json, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    opt_ys = opt_json.replace("\\", "/")
+    map_ys = mapped_v.replace("\\", "/")
+    script = f"read_json {opt_ys}\n{_KEEP_UNDEFINED}\nwrite_verilog -noattr {map_ys}"
+    ok, _ = _run_yosys(script, work_dir, name=f"emit_{mode}", timeout=45)
+    if not ok or not os.path.isfile(mapped_v):
+        return None
+    netlist = open(mapped_v, encoding="utf-8", errors="replace").read()
+    return emit_single_module_verilog(orig_source, top, netlist)
+
+
+def _generate_xsafe_abc_candidate(
+    source: str,
+    orig_source: str,
+    top: str,
+    recipe_name: str,
+    recipe_cmd: str,
+    work_dir: str,
+) -> str | None:
+    doc = _elaborate_json(source, top, work_dir, opts=_KEEP_UNDEFINED)
+    if not doc or top not in doc.get("modules", {}):
+        return None
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    has_seq = any(SEQ_CELL_RE.fullmatch(c["type"]) for c in mod.get("cells", {}).values())
+    mapped_v = os.path.join(work_dir, "mapped.v")
+    map_ys = mapped_v.replace("\\", "/")
+    in_ys = os.path.join(work_dir, "input.v").replace("\\", "/")
+
+    seq_direct = {"xsafe-share", "xsafe-dc2-bal-rw", "xsafe-simple-bal"}
+    if not tainted and (recipe_name in seq_direct or not has_seq):
+        script = (
+            f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
+            f"opt_expr\nopt_clean\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
+        )
+    else:
+        submod = f"{top}__core2s"
+        if not partition_2state_subcircuit(doc, top, submod):
+            return None
+        part_json = os.path.join(work_dir, "part.json")
+        with open(part_json, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        part_ys = part_json.replace("\\", "/")
+        script = (
+            f"read_json {part_ys}\ncd {submod}\n{recipe_cmd}\ncd ..\n"
+            f"hierarchy -top {top}\nflatten\n{_KEEP_UNDEFINED}\n"
+            f"write_verilog -noattr {map_ys}"
+        )
+    ok, _ = _run_yosys(script, work_dir, name=f"abc_{recipe_name}", timeout=45)
+    if not ok or not os.path.isfile(mapped_v):
+        return None
+    netlist = open(mapped_v, encoding="utf-8", errors="replace").read()
+    return emit_single_module_verilog(orig_source, top, netlist)
+
+
+def _eval_and_accept(
+    cand_rtl: str,
+    label: str,
+    mode_tag: str,
+    baseline_path: str,
+    top: str,
+    work_dir: str,
+    best: dict[str, Any],
+    base_depth: int,
+    tb_file: str,
+    equiv_tb_mode: str,
+    env_file: str,
+    circuit_type: str,
+    enable_formal: bool,
+    formal_timeout: int,
+    eda_timeout: int,
+) -> tuple[bool, dict[str, Any]]:
+    """Run 1s PPA prescreen first; only invoke equivalence check if PPA beats current best."""
+    cand_dir = os.path.join(work_dir, f"local_{label}")
+    os.makedirs(cand_dir, exist_ok=True)
+    cand_path = os.path.join(cand_dir, "cand.v")
+    with open(cand_path, "w", encoding="utf-8") as fh:
+        fh.write(cand_rtl.rstrip() + "\n")
+
+    # 50ms syntax probe
+    syn_ok, syn_err = eda.quick_syntax_check(cand_path)
+    if not syn_ok:
+        return False, {
+            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None,
+            "status": "SYNTH_FAIL", "tokens": 0, "note": f"{label}: {eda.summarize_error_note('synthesis', syn_err)}",
+        }
+
+    # 1s Yosys PPA prescreen
+    prof = eda.synthesize_and_profile(cand_path, top, cand_dir, tag=label, timeout=eda_timeout)
+    if not prof["ok"]:
+        return False, {
+            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None,
+            "status": "SYNTH_FAIL", "tokens": 0, "note": f"{label}: {eda.summarize_error_note('synthesis', prof['error'])}",
+        }
+
+    better, reason = eda.is_better_candidate(
+        cand_area=prof["area"],
+        cand_depth=prof["depth"],
+        best_area=best["area"],
+        best_depth=best["depth"],
+        base_depth=base_depth,
+    )
+    if not better:
+        return False, {
+            "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
+            "status": "PRESCREEN_SKIP", "tokens": 0, "note": f"{label}: {reason}",
+        }
+
+    eq = eda.check_equivalence(
+        gold_rtl=baseline_path,
+        opt_rtl=cand_path,
+        top=top,
+        equiv_dir=os.path.join(cand_dir, "equiv"),
+        tb_file=tb_file,
+        equiv_tb_mode=equiv_tb_mode,
+        env_file=env_file,
+        timeout=eda_timeout,
+        circuit_type=circuit_type,
+        enable_formal=enable_formal,
+        formal_timeout=formal_timeout,
+    )
+    if not eq["ok"]:
+        return False, {
+            "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
+            "status": f"EQUIV_{eq['status']}", "tokens": 0,
+            "note": f"{label}: {eda.summarize_error_note('equiv', eq['summary'])}",
+        }
+
+    best["rtl"] = cand_rtl
+    best["area"] = prof["area"]
+    best["depth"] = prof["depth"]
+    best["summary"] = prof["summary"]
+    best["equiv"] = eq["status"]
+    best["equiv_src"] = eq["tb_source"]
+    best["accepted"] = True
+    best["win_labels"].append(label)
+    return True, {
+        "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
+        "status": eq["status"], "tokens": 0,
+        "note": f"{label} NEW BEST ({reason}, {eq['tb_source']})",
+    }
+
+
+def run_local_cross_layer(
+    state: dict[str, Any],
+    base_prof: dict[str, Any],
+    baseline_rtl: str,
+    top: str,
+    tb_file: str,
+    local_mode: str = "full",
+) -> dict[str, Any]:
+    """Run zero-token cross-layer local optimization (`src`, `rtlil`, `abc`, or `full`)."""
+    t0 = time.time()
+    work_dir = os.path.abspath(state["work_dir"])
+    baseline_path = os.path.abspath(state["baseline_path"])
+    equiv_tb_mode = state.get("equiv_tb_mode", "file")
+    env_file = state.get("env_file", ".env")
+    circuit_type = base_prof["circuit_type"]
+    enable_formal = bool(state.get("enable_formal", True))
+    formal_timeout = int(state.get("formal_timeout", 12))
+    eda_timeout = int(state.get("eda_timeout", 120))
+    base_depth = int(base_prof["depth"])
+
+    best: dict[str, Any] = {
+        "rtl": baseline_rtl,
+        "area": float(base_prof["area"]),
+        "depth": base_depth,
+        "summary": base_prof["summary"],
+        "equiv": "BASELINE",
+        "equiv_src": "",
+        "accepted": False,
+        "win_labels": [],
+    }
+    history: list[dict[str, Any]] = []
+    common_kw = dict(
+        baseline_path=baseline_path,
+        top=top,
+        work_dir=work_dir,
+        best=best,
+        base_depth=base_depth,
+        tb_file=tb_file,
+        equiv_tb_mode=equiv_tb_mode,
+        env_file=env_file,
+        circuit_type=circuit_type,
+        enable_formal=enable_formal,
+        formal_timeout=formal_timeout,
+        eda_timeout=eda_timeout,
+    )
+
+    if local_mode in ("src", "full"):
+        # Phase 1: Composable generic source-level rewrites
+        for label, rule_fn in SOURCE_RULES:
+            base_clean = _strip_comments(best["rtl"])
+            try:
+                cand = rule_fn(best["rtl"], top)
+            except Exception:
+                continue
+            if _strip_comments(cand) == base_clean:
+                continue
+            won, entry = _eval_and_accept(cand, label, "local_src", **common_kw)
+            history.append(entry)
+            if won:
+                print(
+                    f"[agent] [{state.get('case_name', top)}] Local {label} WIN: "
+                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                    flush=True,
+                )
+
+    if local_mode in ("rtlil", "full"):
+        # Phase 2 & 3: Word-level RTLIL arithmetic transforms
+        for mode in RTLIL_ARITH_RULES:
+            with tempfile.TemporaryDirectory(prefix=f"rtlil_{mode}_") as td:
+                cand = _generate_arith_candidate(best["rtl"], baseline_rtl, top, mode, td)
+            if not cand:
+                continue
+            won, entry = _eval_and_accept(cand, mode, "local_rtlil", **common_kw)
+            history.append(entry)
+            if won:
+                print(
+                    f"[agent] [{state.get('case_name', top)}] Local {mode} WIN: "
+                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                    flush=True,
+                )
+
+    # Phase 4: 4-state taint-isolated ABC refinement (both `abc` and `full` modes)
+    if local_mode in ("abc", "full"):
+        seed_rtl = best["rtl"]
+        for recipe_name, recipe_cmd in XSAFE_ABC_RECIPES:
+            with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
+                cand = _generate_xsafe_abc_candidate(seed_rtl, baseline_rtl, top, recipe_name, recipe_cmd, td)
+            if not cand:
+                continue
+            won, entry = _eval_and_accept(cand, recipe_name, "local_abc", **common_kw)
+            history.append(entry)
+            if won:
+                print(
+                    f"[agent] [{state.get('case_name', top)}] Local {recipe_name} WIN: "
+                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                    flush=True,
+                )
+
+    best["history"] = history
+    best["elapsed_sec"] = time.time() - t0
+    return best
+
+
+def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Try zero-token ABC level/balance recipes to pull a near_best candidate back under base_depth."""
+    top = state["top"]
+    baseline_rtl = state["baseline_rtl"]
+    baseline_path = os.path.abspath(state["baseline_path"])
+    base_depth = int(state["base_depth"])
+    best_area = float(state["best_area"])
+    best_depth = int(state["best_depth"])
+    work_dir = os.path.abspath(state["work_dir"])
+
+    target_recipes = [
+        ("xsafe-level-aig", dict(XSAFE_ABC_RECIPES)["xsafe-level-aig"]),
+        ("xsafe-simple-bal", dict(XSAFE_ABC_RECIPES)["xsafe-simple-bal"]),
+        ("xsafe-dc2-bal-rw", dict(XSAFE_ABC_RECIPES)["xsafe-dc2-bal-rw"]),
+    ]
+    for rname, rcmd in target_recipes:
+        with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:
+            cand = _generate_xsafe_abc_candidate(near_rtl, baseline_rtl, top, rname, rcmd, td)
+        if not cand:
+            continue
+        rdir = os.path.join(work_dir, f"rescue_r{state.get('round_idx', 1)}_{rname}")
+        os.makedirs(rdir, exist_ok=True)
+        cpath = os.path.join(rdir, "cand.v")
+        with open(cpath, "w", encoding="utf-8") as fh:
+            fh.write(cand.rstrip() + "\n")
+        syn_ok, _ = eda.quick_syntax_check(cpath)
+        if not syn_ok:
+            continue
+        prof = eda.synthesize_and_profile(cpath, top, rdir, tag=rname, timeout=int(state.get("eda_timeout", 120)))
+        if not prof["ok"]:
+            continue
+        better, reason = eda.is_better_candidate(prof["area"], prof["depth"], best_area, best_depth, base_depth)
+        if not better:
+            continue
+        eq = eda.check_equivalence(
+            gold_rtl=baseline_path,
+            opt_rtl=cpath,
+            top=top,
+            equiv_dir=os.path.join(rdir, "equiv"),
+            tb_file=state.get("tb_file", ""),
+            equiv_tb_mode=state.get("equiv_tb_mode", "file"),
+            env_file=state.get("env_file", ".env"),
+            timeout=int(state.get("eda_timeout", 120)),
+            circuit_type=state.get("circuit_type", "auto"),
+            enable_formal=bool(state.get("enable_formal", True)),
+            formal_timeout=int(state.get("formal_timeout", 12)),
+        )
+        if eq["ok"]:
+            return {
+                "rtl": cand,
+                "area": prof["area"],
+                "depth": prof["depth"],
+                "summary": prof["summary"],
+                "equiv_status": eq["status"],
+                "equiv_src": eq["tb_source"],
+                "recipe": rname,
+                "reason": reason,
+            }
+    return None
