@@ -22,7 +22,12 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
 
 
-def resolve_llm_config(env_file: str = ".env", backend: str = "", mock_mode: str = "") -> dict[str, Any]:
+def resolve_llm_config(
+    env_file: str = ".env",
+    backend: str = "",
+    model: str = "",
+    mock_mode: str = "",
+) -> dict[str, Any]:
     if mock_mode:
         return {
             "backend": "mock",
@@ -31,15 +36,47 @@ def resolve_llm_config(env_file: str = ".env", backend: str = "", mock_mode: str
             "model": f"mock-{mock_mode}",
             "key_source": "mock",
         }
-    return llm_agent.resolve_config(env_file, backend=backend)
+    cfg = llm_agent.resolve_config(env_file, backend=backend)
+    if model:
+        cfg["model"] = model
+    return cfg
 
 
 def extract_verilog_safe(text: str, top: str) -> tuple[bool, str, str]:
-    """Extract Verilog code block without calling sys.exit; returns (ok, code, err)."""
-    blocks = re.findall(r"```(?:verilog|systemverilog|sv|v)?\s*\n(.*?)```", text, re.S | re.I)
-    src = (blocks[-1] if blocks else text).strip()
-    if not src or "module " not in src:
+    """Robustly extract a complete Verilog module block even with Plan-then-Code prose."""
+    if not text or not text.strip():
+        return False, "", "LLM 响应为空"
+
+    blocks = re.findall(r"```(?:verilog|systemverilog|sv|v)?[^\S\r\n]*\r?\n(.*?)```", text, re.S | re.I)
+    src = ""
+    if blocks:
+        # Prefer the last fenced block containing the target top module definition
+        if top:
+            top_re = re.compile(r"\bmodule\s+" + re.escape(top) + r"\b")
+            for b in reversed(blocks):
+                if top_re.search(b):
+                    src = b.strip()
+                    break
+        if not src:
+            for b in reversed(blocks):
+                if re.search(r"\bmodule\s+[A-Za-z_]", b) and re.search(r"\bendmodule\b", b):
+                    src = b.strip()
+                    break
+        if not src:
+            src = blocks[-1].strip()
+    else:
+        # Unfenced fallback: trim leading/trailing prose around module ... endmodule
+        m_start = re.search(r"(?:`timescale[^\n]*\r?\n\s*)?\bmodule\s+[A-Za-z_]", text)
+        ends = list(re.finditer(r"\bendmodule\b", text))
+        if m_start and ends and ends[-1].end() > m_start.start():
+            src = text[m_start.start():ends[-1].end()].strip()
+        else:
+            src = text.strip()
+
+    if not src or not re.search(r"\bmodule\s+[A-Za-z_]", src):
         return False, "", "LLM 响应中未找到合法的 Verilog module 定义"
+    if not re.search(r"\bendmodule\b", src):
+        return False, "", "提取的 Verilog 代码缺少 endmodule（可能被截断）"
     if top and not re.search(r"\bmodule\s+" + re.escape(top) + r"\b", src):
         return False, "", f"提取的代码中缺少顶层模块 `module {top}`"
     return True, src, ""
@@ -105,7 +142,17 @@ def _mock_generate(prompt: str, mock_mode: str, ctx: dict[str, Any]) -> dict[str
         "endmodule\n"
     )
 
+    barrel_near_best_rtl = (
+        "module barrel_shifter (in, ctrl, out);\n"
+        "  input  [7:0] in;\n"
+        "  input  [2:0] ctrl;\n"
+        "  output [7:0] out;\n"
+        "  assign out = in >> ctrl;\n"
+        "endmodule\n"
+    )
     good_rtl = barrel_opt_rtl if top == "barrel_shifter" else baseline_rtl
+    action_mode = ctx.get("action_mode", "init")
+    plan_prefix = ""
 
     if mock_mode == "normal":
         # Round 1 succeeds with optimal RTL; Round 2+ returns identical RTL -> triggers early stop
@@ -125,10 +172,41 @@ def _mock_generate(prompt: str, mock_mode: str, ctx: dict[str, Any]) -> dict[str
             code = good_rtl
         else:
             code = barrel_buggy_equiv_rtl if top == "barrel_shifter" else syntax_error_rtl
+    elif mock_mode == "depth_fix":
+        # Round 1 returns lower-area RTL with ltp=4 (>3) -> triggers near_best + depth_fix
+        # Round 2 (depth_fix) restores ltp=3 while staying below baseline area -> NEW BEST
+        if action_mode == "depth_fix":
+            plan_prefix = (
+                "优化计划：\n"
+                "1. 上轮逻辑级数超出基线，主因是全扁平移位树被拆成 4 级。\n"
+                "2. 将恒零输入位封装为单门 mask0_cell，其余位保留平衡 3 级 mux2X1。\n"
+                "3. 逐位等价核对完成，确保 ltp 压回 <= 3。\n\n"
+            )
+            code = good_rtl
+        else:
+            plan_prefix = (
+                "优化计划：\n"
+                "1. 原设计子模块边界阻断常量 1'b0 传播。\n"
+                "2. 改为直接右移表达式以消除退化选择器并显著降低面积。\n"
+                "3. 核对端口方向、位宽及零填充右移语义一致。\n\n"
+            )
+            code = barrel_near_best_rtl if top == "barrel_shifter" else good_rtl
+    elif mock_mode == "portfolio":
+        focus = ctx.get("portfolio_focus", "")
+        if focus == "area_share":
+            # Branch A: valid but worse/no-gain candidate
+            code = baseline_rtl
+            plan_prefix = "优化计划（分支A-资源共享）：保守保持基线结构。\n\n"
+        elif focus == "arch_balance":
+            # Branch B: strictly better lower-area ltp=3 candidate
+            code = good_rtl
+            plan_prefix = "优化计划（分支B-微架构平衡）：退化选择器替换为 mask0 并保持 3 级平衡。\n\n"
+        else:
+            code = baseline_rtl
     else:
         code = good_rtl
 
-    content = f"```verilog\n{code.strip()}\n```"
+    content = f"{plan_prefix}```verilog\n{code.strip()}\n```"
     p_tok = _estimate_tokens(prompt)
     c_tok = _estimate_tokens(content)
     return {

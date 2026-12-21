@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 
-from agent import eda, llm_client, prompts, report
+from agent import classifier, eda, llm_client, prompts, report
 from agent.state import OptState
 
 
@@ -45,9 +45,18 @@ def analyze_node(state: OptState) -> dict[str, Any]:
     if equiv_mode == "file" and not tb_file:
         tb_file = eda.resolve_tb_file(baseline_path)
 
+    cls = classifier.classify_circuit(
+        rtl_source=baseline_rtl,
+        circuit_type=prof["circuit_type"],
+        top_cells=prof.get("all_cells", prof.get("top_cells", [])),
+        total_area=prof["area"],
+        depth=prof["depth"],
+        ltp_steps=prof.get("ltp_steps", []),
+    )
+
     _log(
         f"[{state.get('case_name', top)}] Baseline: type={prof['circuit_type']}, "
-        f"area={prof['area']:.3f}, ltp={prof['depth']}"
+        f"area={prof['area']:.3f}, ltp={prof['depth']}, tags={cls['tags']}"
     )
 
     return {
@@ -59,6 +68,9 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "base_seq_area": prof["seq_area"],
         "base_depth": prof["depth"],
         "base_summary": prof["summary"],
+        "archetype_tags": cls["tags"],
+        "archetype_reasons": cls["reasons"],
+        "archetype_summary": cls["summary"],
         "round_idx": 1,
         "repair_idx": 0,
         "action_mode": "init",
@@ -70,6 +82,15 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "best_equiv": "BASELINE",
         "accepted": False,
         "no_improve_streak": 0,
+        "near_best_rtl": "",
+        "near_best_area": 0.0,
+        "near_best_depth": 0,
+        "near_best_summary": "",
+        "near_best_round": 0,
+        "depth_fix_attempts": 0,
+        "portfolio_used": False,
+        "portfolio_focus": "",
+        "preverified": False,
         "history": [],
         "prompt_tokens": 0,
         "completion_tokens": 0,
@@ -80,25 +101,320 @@ def analyze_node(state: OptState) -> dict[str, Any]:
     }
 
 
+def _should_trigger_portfolio(state: OptState) -> bool:
+    if not state.get("enable_portfolio") or state.get("portfolio_used"):
+        return False
+    mode = state.get("action_mode", "init")
+    if mode not in ("init", "refine"):
+        return False
+    max_tokens = int(state.get("max_total_tokens", 30000))
+    if int(state.get("total_tokens", 0)) >= int(max_tokens * 0.75):
+        return False
+    # Mock portfolio mode always triggers on round 1 init for deterministic testing
+    if state.get("mock_mode") == "portfolio" and mode == "init":
+        return True
+    base_area = float(state.get("base_area", 0.0))
+    base_lines = len(state.get("baseline_rtl", "").splitlines())
+    if mode == "init" and (
+        base_area >= 200.0 or (state.get("circuit_type") == "seq" and base_lines >= 80)
+    ):
+        return True
+    if mode == "refine" and not state.get("accepted") and not state.get("near_best_rtl"):
+        return True
+    return False
+
+
+def _portfolio_rank(item: dict[str, Any], base_depth: int) -> tuple[int, float, int]:
+    """Lower tuple is better."""
+    if item["verified_ok"]:
+        area = float(item["area"])
+        depth = int(item["depth"])
+        if depth <= base_depth:
+            return (0, area, depth)
+        if depth <= base_depth + eda.NEAR_BEST_DEPTH_MARGIN:
+            return (1, area, depth)
+        return (2, area, depth)
+    if item["synth_ok"]:
+        return (3, float(item.get("area") or 1e9), int(item.get("depth") or 10**6))
+    if item["extract_ok"]:
+        return (4, 1e9, 10**6)
+    return (5, 1e9, 10**6)
+
+
+def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Run 2 orthogonal portfolio branches locally and pass the winner forward."""
+    case_name = state.get("case_name", state.get("top", ""))
+    mode = state.get("action_mode", "init")
+    r_idx = int(state.get("round_idx", 1))
+    rep_idx = int(state.get("repair_idx", 0))
+    base_depth = int(state.get("base_depth", 0))
+    base_area = float(state.get("base_area", 0.0))
+
+    branches = [
+        ("A", "area_share", "portfolio_A"),
+        ("B", "arch_balance", "portfolio_B"),
+    ]
+    results: list[dict[str, Any]] = []
+    add_p = 0
+    add_c = 0
+    add_t = 0
+    add_calls = 0
+    model_used = state.get("model_name") or cfg.get("model") or "-"
+
+    for label, focus, mode_tag in branches:
+        branch_state = dict(state)
+        branch_state["portfolio_focus"] = focus
+        prompt = (
+            prompts.build_refine_prompt(branch_state)
+            if mode == "refine"
+            else prompts.build_init_prompt(branch_state)
+        )
+        btag = f"r{r_idx}_fix{rep_idx}_p{label}"
+        _log(f"[{case_name}] Portfolio branch {label} ({focus}) on {btag} ...")
+        try:
+            resp = llm_client.call_llm_with_usage(
+                prompt=prompt,
+                cfg=cfg,
+                temperature=float(state.get("temperature", 0.2)),
+                timeout=int(state.get("llm_timeout", 300)),
+                mock_mode=state.get("mock_mode", ""),
+                mock_ctx={
+                    "top": state.get("top", ""),
+                    "baseline_rtl": state.get("baseline_rtl", ""),
+                    "round_idx": r_idx,
+                    "repair_idx": rep_idx,
+                    "action_mode": mode,
+                    "portfolio_focus": focus,
+                },
+            )
+        except Exception as e:  # noqa: BLE001
+            _log(f"[{case_name}] Portfolio branch {label} LLM error: {e}")
+            results.append({
+                "label": label,
+                "focus": focus,
+                "mode_tag": mode_tag,
+                "prompt": prompt,
+                "raw": "",
+                "extract_ok": False,
+                "synth_ok": False,
+                "verified_ok": False,
+                "fail_stage": "llm_error",
+                "status": "LLM_ERR",
+                "error": str(e),
+                "code": "",
+                "cand_path": "",
+                "area": None,
+                "seq_area": 0.0,
+                "depth": None,
+                "summary": "",
+                "equiv_status": "ERROR",
+                "equiv_log": "",
+                "equiv_src": "",
+                "tokens": 0,
+            })
+            continue
+
+        model_used = resp.get("model") or model_used
+        raw_text = resp["content"]
+        raw_path = os.path.join(state["work_dir"], f"{btag}_raw.md")
+        with open(raw_path, "w", encoding="utf-8") as fh:
+            fh.write(raw_text)
+
+        btok = int(resp["total_tokens"])
+        add_p += int(resp["prompt_tokens"])
+        add_c += int(resp["completion_tokens"])
+        add_t += btok
+        add_calls += 1
+
+        ok, code, err_msg = llm_client.extract_verilog_safe(raw_text, state.get("top", ""))
+        cand_path = os.path.join(state["work_dir"], f"{btag}_cand.v")
+        if not ok:
+            results.append({
+                "label": label,
+                "focus": focus,
+                "mode_tag": mode_tag,
+                "prompt": prompt,
+                "raw": raw_text,
+                "extract_ok": False,
+                "synth_ok": False,
+                "verified_ok": False,
+                "fail_stage": "extract",
+                "status": "EXTRACT_FAIL",
+                "error": err_msg,
+                "code": "",
+                "cand_path": "",
+                "area": None,
+                "seq_area": 0.0,
+                "depth": None,
+                "summary": "",
+                "equiv_status": "ERROR",
+                "equiv_log": "",
+                "equiv_src": "",
+                "tokens": btok,
+            })
+            continue
+
+        with open(cand_path, "w", encoding="utf-8") as fh:
+            fh.write(code.rstrip() + "\n")
+
+        prof = eda.synthesize_and_profile(
+            cand_path,
+            state["top"],
+            state["work_dir"],
+            tag=btag,
+            timeout=int(state.get("eda_timeout", 120)),
+        )
+        if not prof["ok"]:
+            results.append({
+                "label": label,
+                "focus": focus,
+                "mode_tag": mode_tag,
+                "prompt": prompt,
+                "raw": raw_text,
+                "extract_ok": True,
+                "synth_ok": False,
+                "verified_ok": False,
+                "fail_stage": "synthesis",
+                "status": "SYNTH_FAIL",
+                "error": prof["error"],
+                "code": code,
+                "cand_path": cand_path,
+                "area": None,
+                "seq_area": 0.0,
+                "depth": None,
+                "summary": "",
+                "equiv_status": "ERROR",
+                "equiv_log": "",
+                "equiv_src": "",
+                "tokens": btok,
+            })
+            continue
+
+        eq_dir = os.path.join(state["work_dir"], f"equiv_{btag}")
+        eq = eda.check_equivalence(
+            gold_rtl=state["baseline_path"],
+            opt_rtl=cand_path,
+            top=state["top"],
+            equiv_dir=eq_dir,
+            tb_file=state.get("tb_file", ""),
+            equiv_tb_mode=state.get("equiv_tb_mode", "file"),
+            env_file=state.get("env_file", ".env"),
+            timeout=int(state.get("eda_timeout", 120)),
+            circuit_type=state.get("circuit_type", "auto"),
+            enable_formal=bool(state.get("enable_formal", True)),
+            formal_timeout=int(state.get("formal_timeout", 12)),
+        )
+        _log(
+            f"[{case_name}] Portfolio branch {label} -> "
+            f"{eq['status']} ({eq['tb_source']}): area={prof['area']:.3f}, ltp={prof['depth']}"
+        )
+        results.append({
+            "label": label,
+            "focus": focus,
+            "mode_tag": mode_tag,
+            "prompt": prompt,
+            "raw": raw_text,
+            "extract_ok": True,
+            "synth_ok": True,
+            "verified_ok": bool(eq["ok"]),
+            "fail_stage": "" if eq["ok"] else "equiv",
+            "status": eq["status"] if eq["ok"] else f"EQUIV_{eq['status']}",
+            "error": "" if eq["ok"] else eq["summary"],
+            "code": code,
+            "cand_path": cand_path,
+            "area": prof["area"],
+            "seq_area": prof["seq_area"],
+            "depth": prof["depth"],
+            "summary": prof["summary"],
+            "equiv_status": eq["status"],
+            "equiv_log": eq["log_path"],
+            "equiv_src": eq["tb_source"],
+            "tokens": btok,
+        })
+
+    # Choose best branch; record loser(s) in history so token accounting stays exact
+    ranked = sorted(results, key=lambda it: _portfolio_rank(it, base_depth))
+    winner = ranked[0]
+    history = list(state.get("history", []))
+    for loser in ranked[1:]:
+        if loser["verified_ok"]:
+            pct = ((float(loser["area"]) - base_area) / base_area * 100.0) if base_area > 0 else 0.0
+            note = f"portfolio 淘汰（保留 {winner['label']}）: 面积 {pct:+.1f}%, ltp={loser['depth']}, src={loser['equiv_src']}"
+        else:
+            note = f"portfolio 淘汰: {eda.summarize_error_note(loser['fail_stage'], loser['error'])}"
+        history.append({
+            "round": r_idx,
+            "repair": rep_idx,
+            "mode": loser["mode_tag"],
+            "area": loser["area"],
+            "depth": loser["depth"],
+            "status": loser["status"],
+            "tokens": loser["tokens"],
+            "note": note,
+        })
+
+    _log(
+        f"[{case_name}] Portfolio selected branch {winner['label']} ({winner['focus']}): "
+        f"status={winner['status']}, area={winner['area']}, ltp={winner['depth']}"
+    )
+    out: dict[str, Any] = {
+        "model_name": model_used,
+        "portfolio_used": True,
+        "portfolio_focus": winner["focus"],
+        "preverified": True,
+        "last_prompt": winner["prompt"],
+        "last_raw_response": winner["raw"],
+        "candidate_rtl": winner["code"],
+        "candidate_path": winner["cand_path"],
+        "candidate_ok": winner["verified_ok"],
+        "fail_stage": winner["fail_stage"],
+        "last_error": winner["error"],
+        "equiv_status": winner["equiv_status"],
+        "equiv_log_path": winner["equiv_log"],
+        "equiv_tb_source": winner["equiv_src"],
+        "history": history,
+        "prompt_tokens": int(state.get("prompt_tokens", 0)) + add_p,
+        "completion_tokens": int(state.get("completion_tokens", 0)) + add_c,
+        "total_tokens": int(state.get("total_tokens", 0)) + add_t,
+        "llm_calls": int(state.get("llm_calls", 0)) + add_calls,
+    }
+    if winner["area"] is not None:
+        out["candidate_area"] = float(winner["area"])
+        out["candidate_seq_area"] = float(winner["seq_area"])
+    if winner["depth"] is not None:
+        out["candidate_depth"] = int(winner["depth"])
+    if winner["summary"]:
+        out["candidate_summary"] = winner["summary"]
+    if winner["fail_stage"] == "llm_error" and add_calls == 0:
+        out["stop_reason"] = f"llm_error: {winner['error'][:120]}"
+    return out
+
+
 def optimize_node(state: OptState) -> dict[str, Any]:
-    """Node 2: Build scenario-specific prompt, invoke LLM, account tokens, extract Verilog."""
+    """Node 2: Build scenario-specific prompt (or 2-way portfolio), invoke LLM, extract Verilog."""
     mode = state.get("action_mode", "init")
     r_idx = int(state.get("round_idx", 1))
     rep_idx = int(state.get("repair_idx", 0))
     case_name = state.get("case_name", state.get("top", ""))
 
+    cfg = llm_client.resolve_llm_config(
+        env_file=state.get("env_file", ".env"),
+        backend=state.get("backend", ""),
+        model=state.get("model_override", ""),
+        mock_mode=state.get("mock_mode", ""),
+    )
+
+    if _should_trigger_portfolio(state):
+        return _run_portfolio_optimize(state, cfg)
+
     if mode == "repair":
         prompt = prompts.build_repair_prompt(state)
+    elif mode == "depth_fix":
+        prompt = prompts.build_depth_fix_prompt(state)
     elif mode == "refine":
         prompt = prompts.build_refine_prompt(state)
     else:
         prompt = prompts.build_init_prompt(state)
-
-    cfg = llm_client.resolve_llm_config(
-        env_file=state.get("env_file", ".env"),
-        backend=state.get("backend", ""),
-        mock_mode=state.get("mock_mode", ""),
-    )
 
     tag = f"r{r_idx}_fix{rep_idx}"
     _log(f"[{case_name}] Optimize {tag} (mode={mode}, model={cfg.get('model') or '-'}) ...")
@@ -116,6 +432,7 @@ def optimize_node(state: OptState) -> dict[str, Any]:
                 "round_idx": r_idx,
                 "repair_idx": rep_idx,
                 "action_mode": mode,
+                "portfolio_focus": state.get("portfolio_focus", ""),
             },
         )
     except Exception as e:  # noqa: BLE001
@@ -124,6 +441,7 @@ def optimize_node(state: OptState) -> dict[str, Any]:
             "last_prompt": prompt,
             "last_raw_response": "",
             "candidate_ok": False,
+            "preverified": False,
             "fail_stage": "llm_error",
             "last_error": str(e),
             "stop_reason": f"llm_error: {str(e)[:120]}",
@@ -147,7 +465,6 @@ def optimize_node(state: OptState) -> dict[str, Any]:
     else:
         _log(f"[{case_name}] Extract failed on {tag}: {err_msg}")
 
-    # Store last call's token delta inside state via a transient field or compute from total
     return {
         "model_name": resp.get("model") or state.get("model_name") or cfg.get("model") or "-",
         "last_prompt": prompt,
@@ -155,6 +472,7 @@ def optimize_node(state: OptState) -> dict[str, Any]:
         "candidate_rtl": code if ok else "",
         "candidate_path": cand_path if ok else "",
         "candidate_ok": ok,
+        "preverified": False,
         "fail_stage": "" if ok else "extract",
         "last_error": "" if ok else err_msg,
         "prompt_tokens": new_p,
@@ -180,7 +498,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
     call_tok = max(0, int(state.get("total_tokens", 0)) - prev_tok)
 
     def _fail_update(stage: str, status_label: str, err: str, area=None, depth=None) -> dict[str, Any]:
-        short_note = err.splitlines()[0][:120] if err else status_label
+        short_note = eda.summarize_error_note(stage, err)
         history.append({
             "round": r_idx,
             "repair": rep_idx,
@@ -198,6 +516,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
         )
         upd: dict[str, Any] = {
             "candidate_ok": False,
+            "preverified": False,
             "should_repair": can_repair,
             "fail_stage": stage,
             "last_error": err,
@@ -212,7 +531,31 @@ def verify_node(state: OptState) -> dict[str, Any]:
             _log(f"[{case_name}] {tag} {status_label} (repair budget exhausted)")
         return upd
 
-    # 3.0 Previous LLM / extract failure
+    # 3.0 Fast path: portfolio winner already synthesized & equivalence-checked
+    if state.get("preverified"):
+        if state.get("candidate_ok"):
+            return {
+                "preverified": False,
+                "should_repair": False,
+                "fail_stage": "",
+                "last_error": "",
+            }
+        st = state.get("fail_stage", "extract")
+        status_label = {
+            "llm_error": "LLM_ERR",
+            "extract": "EXTRACT_FAIL",
+            "synthesis": "SYNTH_FAIL",
+            "equiv": f"EQUIV_{state.get('equiv_status', 'FAIL')}",
+        }.get(st, "ERROR")
+        return _fail_update(
+            st,
+            status_label,
+            state.get("last_error", "portfolio branch failed"),
+            area=state.get("candidate_area"),
+            depth=state.get("candidate_depth"),
+        )
+
+    # 3.1 Previous LLM / extract failure
     if not state.get("candidate_ok"):
         return _fail_update(
             state.get("fail_stage", "extract"),
@@ -220,7 +563,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
             state.get("last_error", "extract failed"),
         )
 
-    # 3.1 Yosys synthesis + PPA profiling
+    # 3.2 Yosys synthesis + PPA profiling
     prof = eda.synthesize_and_profile(
         state["candidate_path"],
         state["top"],
@@ -231,7 +574,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
     if not prof["ok"]:
         return _fail_update("synthesis", "SYNTH_FAIL", prof["error"])
 
-    # 3.2 Equivalence verification
+    # 3.3 Layered equivalence verification (L0/L1/L2)
     eq_dir = os.path.join(state["work_dir"], f"equiv_{tag}")
     eq = eda.check_equivalence(
         gold_rtl=state["baseline_path"],
@@ -242,6 +585,9 @@ def verify_node(state: OptState) -> dict[str, Any]:
         equiv_tb_mode=state.get("equiv_tb_mode", "file"),
         env_file=state.get("env_file", ".env"),
         timeout=int(state.get("eda_timeout", 120)),
+        circuit_type=state.get("circuit_type", "auto"),
+        enable_formal=bool(state.get("enable_formal", True)),
+        formal_timeout=int(state.get("formal_timeout", 12)),
     )
     if not eq["ok"]:
         return _fail_update(
@@ -253,11 +599,12 @@ def verify_node(state: OptState) -> dict[str, Any]:
         )
 
     _log(
-        f"[{case_name}] {tag} VERIFIED ({eq['status']}): "
+        f"[{case_name}] {tag} VERIFIED ({eq['status']}, {eq['tb_source']}): "
         f"area={prof['area']:.3f}, ltp={prof['depth']}"
     )
     return {
         "candidate_ok": True,
+        "preverified": False,
         "should_repair": False,
         "fail_stage": "",
         "last_error": "",
@@ -296,6 +643,17 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     best_equiv = state.get("best_equiv", "BASELINE")
     accepted = bool(state.get("accepted", False))
     streak = int(state.get("no_improve_streak", 0))
+    base_area = float(state["base_area"])
+    base_depth = int(state["base_depth"])
+
+    near_best_rtl = state.get("near_best_rtl", "")
+    near_best_area = float(state.get("near_best_area", 0.0))
+    near_best_depth = int(state.get("near_best_depth", 0))
+    near_best_summary = state.get("near_best_summary", "")
+    near_best_round = int(state.get("near_best_round", 0))
+    depth_fix_attempts = int(state.get("depth_fix_attempts", 0))
+    near_best_updated = False
+    strategy = state.get("strategy", "langgraph_v2")
 
     if state.get("candidate_ok"):
         prev_tok = sum(int(h.get("tokens", 0)) for h in history)
@@ -307,7 +665,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             cand_depth=cand_depth,
             best_area=best_area,
             best_depth=best_depth,
-            base_depth=int(state["base_depth"]),
+            base_depth=base_depth,
         )
         if better:
             best_rtl = state["candidate_rtl"]
@@ -318,15 +676,55 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             best_equiv = state.get("equiv_status", "PASS")
             accepted = True
             streak = 0
+            if near_best_rtl and best_area <= near_best_area:
+                near_best_rtl = ""
+                near_best_area = 0.0
+                near_best_depth = 0
+                near_best_summary = ""
+                near_best_round = 0
             note = f"NEW BEST ({reason})"
             _log(
                 f"[{case_name}] Round {r_idx} NEW BEST: "
-                f"area={best_area:.3f} (base {state['base_area']:.3f}), ltp={best_depth}"
+                f"area={best_area:.3f} (base {base_area:.3f}), ltp={best_depth}"
             )
         else:
             streak += 1
-            note = f"kept previous best ({reason})"
-            _log(f"[{case_name}] Round {r_idx} no improvement: {reason} (streak={streak})")
+            pct = ((cand_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
+            if strategy != "langgraph_v1" and cand_depth > base_depth:
+                is_near, near_reason = eda.is_near_best_candidate(
+                    cand_area=cand_area,
+                    cand_depth=cand_depth,
+                    best_area=best_area,
+                    base_depth=base_depth,
+                    near_best_area=near_best_area if near_best_rtl else None,
+                    near_best_depth=near_best_depth if near_best_rtl else None,
+                )
+                if is_near:
+                    near_best_rtl = state["candidate_rtl"]
+                    near_best_area = cand_area
+                    near_best_depth = cand_depth
+                    near_best_summary = state["candidate_summary"]
+                    near_best_round = r_idx
+                    near_best_updated = True
+                    note = (
+                        f"面积已降 {pct:+.1f}% 但 ltp={cand_depth}>{base_depth}，"
+                        f"已缓存为 near_best ({near_reason})"
+                    )
+                    _log(
+                        f"[{case_name}] Round {r_idx} NEAR BEST cached ({near_reason}): "
+                        f"area={cand_area:.3f} ({pct:+.1f}%), ltp={cand_depth}>{base_depth}"
+                    )
+                else:
+                    note = (
+                        f"拒绝: 面积 {pct:+.1f}% 且 ltp={cand_depth}>{base_depth} ({near_reason})"
+                    )
+                    _log(f"[{case_name}] Round {r_idx} no improvement: {reason} / {near_reason} (streak={streak})")
+            elif abs(cand_area - best_area) < 1e-6 and cand_depth == best_depth:
+                note = "网表指标与当前最优完全相同，下轮需更换实质性重构手法"
+                _log(f"[{case_name}] Round {r_idx} no improvement: identical_ppa (streak={streak})")
+            else:
+                note = f"kept previous best ({reason})"
+                _log(f"[{case_name}] Round {r_idx} no improvement: {reason} (streak={streak})")
 
         history.append({
             "round": r_idx,
@@ -346,6 +744,11 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     max_tokens = int(state.get("max_total_tokens", 30000))
     total_tokens = int(state.get("total_tokens", 0))
 
+    # Avoid early-stopping immediately after discovering a promising near-best candidate
+    can_depth_fix = near_best_updated and depth_fix_attempts < 2
+    if can_depth_fix and streak >= patience:
+        streak = max(0, patience - 1)
+
     stop_reason = ""
     if total_tokens >= max_tokens:
         stop_reason = f"token_budget_reached ({total_tokens}>={max_tokens})"
@@ -363,13 +766,27 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
         "best_equiv": best_equiv,
         "accepted": accepted,
         "no_improve_streak": streak,
+        "near_best_rtl": near_best_rtl,
+        "near_best_area": near_best_area,
+        "near_best_depth": near_best_depth,
+        "near_best_summary": near_best_summary,
+        "near_best_round": near_best_round,
+        "depth_fix_attempts": depth_fix_attempts,
         "history": history,
         "stop_reason": stop_reason,
     }
     if not stop_reason:
         upd["round_idx"] = r_idx + 1
         upd["repair_idx"] = 0
-        upd["action_mode"] = "refine"
+        if can_depth_fix:
+            upd["action_mode"] = "depth_fix"
+            upd["depth_fix_attempts"] = depth_fix_attempts + 1
+            _log(
+                f"[{case_name}] Scheduling Round {r_idx + 1} as depth_fix "
+                f"(attempt #{depth_fix_attempts + 1}, target ltp<={base_depth})"
+            )
+        else:
+            upd["action_mode"] = "refine"
         upd["fail_stage"] = ""
         upd["last_error"] = ""
     return upd

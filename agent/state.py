@@ -17,6 +17,7 @@ class OptState(TypedDict, total=False):
     env_file: str
     backend: str                # "" | "custom" | "claude-cli"
     model_name: str
+    model_override: str
     exp_tag: str
     strategy: str
     max_rounds: int
@@ -26,7 +27,13 @@ class OptState(TypedDict, total=False):
     temperature: float
     llm_timeout: int
     eda_timeout: int
-    mock_mode: str              # "" (real LLM) | "normal" | "syntax_repair" | "equiv_repair" | "degrade_rollback"
+    mock_mode: str              # "" | "normal" | "syntax_repair" | "equiv_repair" | "degrade_rollback" | "depth_fix" | "portfolio"
+    enable_portfolio: bool
+    portfolio_used: bool
+    portfolio_focus: str
+    preverified: bool
+    enable_formal: bool
+    formal_timeout: int
     record_csv: bool
 
     # ---- Baseline profile ----
@@ -36,11 +43,14 @@ class OptState(TypedDict, total=False):
     base_seq_area: float
     base_depth: int
     base_summary: str
+    archetype_tags: list[str]
+    archetype_reasons: dict[str, list[str]]
+    archetype_summary: str
 
     # ---- Current iteration / repair working state ----
     round_idx: int              # 1-based optimization round
     repair_idx: int             # 0-based repair count within current round
-    action_mode: str            # "init" | "repair" | "refine"
+    action_mode: str            # "init" | "repair" | "refine" | "depth_fix"
     last_prompt: str
     last_raw_response: str
     candidate_rtl: str
@@ -66,6 +76,14 @@ class OptState(TypedDict, total=False):
     best_equiv: str             # "BASELINE" | "PASS" | "SKIP"
     accepted: bool
     no_improve_streak: int
+
+    # ---- Pareto near-best cache (lower area, slightly above base_depth) ----
+    near_best_rtl: str
+    near_best_area: float
+    near_best_depth: int
+    near_best_summary: str
+    near_best_round: int
+    depth_fix_attempts: int
 
     # ---- Trajectory & cost metrics ----
     history: list[dict[str, Any]]

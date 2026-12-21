@@ -67,20 +67,25 @@ def main() -> None:
     ap.add_argument("--outdir", default="", help="单用例输出目录（默认 out_agent/<case>）")
     ap.add_argument("--equiv-tb", default="file", choices=["file", "auto", "llm", "skip"],
                     help="等价性验证激励模式（默认 file，无预置 TB 时自动降级 auto）")
+    ap.add_argument("--no-formal", action="store_true", help="跳过 L1 形式化验证，直接执行 L2 仿真")
+    ap.add_argument("--formal-timeout", type=int, default=12, help="L1 形式化验证超时秒数（默认 12）")
+    ap.add_argument("--portfolio", action="store_true", help="按需启用轻量 2 路定向探索（Micro-Portfolio）")
     ap.add_argument("--tb-file", default="", help="手动指定 testbench 路径（仅单用例有效）")
     ap.add_argument("--env-file", default=os.path.join(SCRIPT_DIR, ".env"), help=".env 配置文件路径")
     ap.add_argument("--backend", default="", choices=["", "custom", "claude-cli"], help="覆盖 LLM 后端")
+    ap.add_argument("--model", default="", help="覆盖 LLM 模型名（留空使用 .env 默认）")
     ap.add_argument("--max-rounds", type=int, default=3, help="最大主优化轮数（默认 3）")
-    ap.add_argument("--max-repairs", type=int, default=2, help="单轮最大自修复次数（默认 2）")
+    ap.add_argument("--max-repairs", type=int, default=1, help="单轮最大自修复次数（默认 1）")
     ap.add_argument("--patience", type=int, default=2, help="连续无改进早停阈值（默认 2）")
     ap.add_argument("--max-tokens", type=int, default=30000, help="单用例总 Token 上限（默认 30000）")
     ap.add_argument("--temperature", type=float, default=0.2, help="LLM 采样温度（默认 0.2）")
     ap.add_argument("--llm-timeout", type=int, default=300, help="单次 LLM 超时秒数")
     ap.add_argument("--eda-timeout", type=int, default=120, help="单次 Yosys/仿真超时秒数")
-    ap.add_argument("--exp-tag", default="langgraph_v1", help="实验标签（写入 results.csv）")
-    ap.add_argument("--strategy", default="langgraph_v1", help="策略名（写入 results.csv）")
+    ap.add_argument("--exp-tag", default="langgraph_v3", help="实验标签（写入 results.csv）")
+    ap.add_argument("--strategy", default="langgraph_v3",
+                    help="策略名（写入 results.csv；langgraph_v1/v2/v3 可用于消融对比）")
     ap.add_argument("--mock", default="",
-                    choices=["", "normal", "syntax_repair", "equiv_repair", "degrade_rollback"],
+                    choices=["", "normal", "syntax_repair", "equiv_repair", "degrade_rollback", "depth_fix", "portfolio"],
                     help="零成本 Mock 测试模式")
     ap.add_argument("--no-csv", action="store_true", help="不追加写入 experiments/results.csv")
     ap.add_argument("--export-graph", default="", help="仅导出 LangGraph Mermaid 图到指定路径并退出")
@@ -126,6 +131,7 @@ def main() -> None:
             "equiv_tb_mode": args.equiv_tb,
             "env_file": args.env_file,
             "backend": args.backend,
+            "model_override": args.model,
             "exp_tag": args.exp_tag,
             "strategy": args.strategy,
             "max_rounds": args.max_rounds,
@@ -136,6 +142,9 @@ def main() -> None:
             "llm_timeout": args.llm_timeout,
             "eda_timeout": args.eda_timeout,
             "mock_mode": args.mock,
+            "enable_portfolio": bool(args.portfolio),
+            "enable_formal": not bool(args.no_formal),
+            "formal_timeout": int(args.formal_timeout),
             "record_csv": not args.no_csv,
             "start_time": time.time(),
         }

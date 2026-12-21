@@ -88,14 +88,25 @@ def build_case_report(state: dict[str, Any]) -> str:
         verdict_line = (
             "**[FALLBACK] 回滚至基线 RTL**（未找到同时满足等价性与延时约束的更优版本，已安全输出原始基线）"
         )
+        if state.get("near_best_rtl"):
+            nb_area = float(state.get("near_best_area", base_area))
+            nb_depth = int(state.get("near_best_depth", base_depth))
+            nb_pct = _pct(base_area, nb_area)
+            verdict_line += (
+                f"\n\n> 注：第 {state.get('near_best_round', '?')} 轮曾发现低面积等价候选 "
+                f"`area={nb_area:.3f}µm² ({nb_pct:+.2f}%)`, `ltp={nb_depth}>{base_depth}`，"
+                "但未能将深度压回基线以内，已严格按铁律回滚输出基线。"
+            )
 
+    archetype_summary = state.get("archetype_summary", "未启用")
     lines = [
         f"# RTL 自动优化报告 — {state.get('case_name', state.get('top', ''))}",
         "",
         f"- **生成时间**：{ts}",
         f"- **基线文件**：`{state.get('baseline_path', '')}`",
         f"- **顶层模块**：`{state.get('top', '')}`（{ctype}）",
-        f"- **模型 / 策略**：`{state.get('model_name', '-')}` / `{state.get('strategy', 'langgraph_v1')}`",
+        f"- **静态识别方向**：{archetype_summary}",
+        f"- **模型 / 策略**：`{state.get('model_name', '-')}` / `{state.get('strategy', 'langgraph_v2')}`",
         f"- **停止原因**：`{stop_reason}`",
         "",
         "## 1. 核心 PPA 与成本汇总",

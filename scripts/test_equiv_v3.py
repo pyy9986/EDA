@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""
+scripts/test_equiv_v3.py —— v3 分层等价验证专项自检（刻意禁用全部预置 TB）
+
+覆盖范围：
+  1. A 组（正确等价改写，8/8 必须 PASS，零误杀）：
+     - 完整 L0+L1+L2（equiv_tb_mode="auto", enable_formal=True）
+     - 纯 L2 增强自动 TB（equiv_tb_mode="auto", enable_formal=False）
+  2. B 组（故意注入细微逻辑/时序/复位 Bug，必须 100% FAIL，零假 PASS）：
+     - case1: 篡改 1 个移位输入位
+     - case2: 反转 RNE 舍入奇偶判断 abs_value_i[0]
+     - case3: ① 真实 v1_baseline/case3/optimized.v（验证 L1 SAT 抓出溢出符号位 Bug）；
+              ② 常规符号位 Bug（验证纯 L2 也抓出）
+     - case4: 中间级 gt4 从严格 < 错改为 <=
+     - case5: 删除 data_out 的 !rst_n 复位清零（验证低有效 rst_n 不卡死复位）
+     - case6: 在 Rst == 1 分支错误清零 FULL = 0（验证门控复位与未复位保持寄存器）
+     - case7: 第 3 级进位 + c2 篡改为 + 1'b0（验证低有效复位 + 4 级流水线）
+     - case8: 去掉 remainer 的符号取反恢复（验证高有效复位 + 多周期握手）
+  3. C 组（test/ 下 2 个未知复杂时序盲测模块）：
+     - Yosys 可综合 + 自等价 PASS + 注入 Bug FAIL（无预置 TB）
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from agent import eda  # noqa: E402
+
+
+def _write(path: str, content: str) -> str:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return path
+
+
+def _run_eq(gold: str, opt: str, top: str, outdir: str, ctype: str, enable_formal: bool) -> dict:
+    return eda.check_equivalence(
+        gold_rtl=gold,
+        opt_rtl=opt,
+        top=top,
+        equiv_dir=outdir,
+        tb_file="",
+        equiv_tb_mode="auto",
+        timeout=60,
+        circuit_type=ctype,
+        enable_formal=enable_formal,
+        formal_timeout=10,
+    )
+
+
+def _make_good_variant(case_name: str, src: str) -> str:
+    """Return a genuinely equivalent variant (or real verified v2 optimized RTL)."""
+    if case_name == "case1":
+        # Real lower-area equivalent barrel shifter
+        return (
+            "module barrel_shifter (in, ctrl, out);\n"
+            "  input  [7:0] in;\n"
+            "  input  [2:0] ctrl;\n"
+            "  output [7:0] out;\n"
+            "  assign out = in >> ctrl;\n"
+            "endmodule\n"
+        )
+    if case_name in ("case4", "case6"):
+        opt_p = os.path.join(ROOT_DIR, "out_agent", "v2_taxonomy_depthfix", case_name, "optimized.v")
+        if os.path.isfile(opt_p):
+            return open(opt_p, encoding="utf-8").read()
+    # Benign equivalent comment + redundant wire tweak
+    return src + "\n// v3 equivalent variant check\n"
+
+
+def _make_buggy_variant(case_name: str, src: str) -> tuple[str, str]:
+    """Inject a subtle functional/reset/timing bug tailored to test the checker."""
+    if case_name == "case1":
+        bug = src.replace(".in1(y[1]),.sel(ctrl[0]),.out(out[0])", ".in1(y[2]),.sel(ctrl[0]),.out(out[0])")
+        assert bug != src
+        return bug, "篡改 out[0] 移位输入 y[1]->y[2]"
+    if case_name == "case2":
+        bug = src.replace("2'b10: round_up = abs_value_i[0];", "2'b10: round_up = ~abs_value_i[0];")
+        assert bug != src
+        return bug, "反转 RNE 舍入奇偶判断 abs_value_i[0]"
+    if case_name == "case3":
+        bug = src.replace("if( a[N-2:0] > b[N-2:0] )", "if( a[N-2:0] >= b[N-2:0] )", 1)
+        assert bug != src
+        return bug, "异号比较 > 篡改为 >="
+    if case_name == "case4":
+        bug = src.replace("assign gt4 = ((9'($unsigned(b_reg))) < (candidate4));",
+                          "assign gt4 = ((9'($unsigned(b_reg))) <= (candidate4));")
+        assert bug != src
+        return bug, "中间级 gt4 从 < 篡改为 <="
+    if case_name == "case5":
+        bug = src.replace("data_out <= 0;", "data_out <= data_out;", 1)
+        assert bug != src
+        return bug, "删除 data_out 低有效异步复位 !rst_n 清零"
+    if case_name == "case6":
+        bug = src.replace("SP = 3'd4;\n                EMPTY = SP[2];",
+                          "SP = 3'd4;\n                FULL = 1'b0;\n                EMPTY = SP[2];")
+        assert bug != src
+        return bug, "在 Rst==1 中错误清零未复位寄存器 FULL"
+    if case_name == "case7":
+        bug = src.replace("{c3, s3} <= a3_ff2 + b3_ff2 + c2;", "{c3, s3} <= a3_ff2 + b3_ff2 + 1'b0;")
+        assert bug != src
+        return bug, "第 3 级进位 + c2 篡改为 + 1'b0"
+    if case_name == "case8":
+        bug = src.replace("assign remainer = (sign & dividend_save[7]) ? ~REMAINER + 1'b1 : REMAINER;",
+                          "assign remainer = REMAINER;")
+        assert bug != src
+        return bug, "去掉 remainer 符号取反恢复"
+    raise ValueError(case_name)
+
+
+def test_all() -> None:
+    comb_cases = {"case1", "case2", "case3", "case4"}
+    with tempfile.TemporaryDirectory(prefix="equiv_v3_test_") as td:
+        print("=== [A 组] 正确等价改写自检（禁用预置 TB：L0+L1+L2 与 纯 L2） ===")
+        for i in range(1, 9):
+            cname = f"case{i}"
+            gold = os.path.join(ROOT_DIR, "case", cname, "rtl.v")
+            top = eda.detect_top(gold)
+            src = open(gold, encoding="utf-8").read()
+            ctype = "comb" if cname in comb_cases else "seq"
+            good_path = _write(os.path.join(td, cname, "good.v"), _make_good_variant(cname, src))
+
+            # Full layered L0+L1+L2
+            r_full = _run_eq(gold, good_path, top, os.path.join(td, cname, "good_full"), ctype, True)
+            assert r_full["status"] == "PASS", f"[{cname}] Full layered false kill! {r_full}"
+
+            # Pure L2 enhanced auto TB
+            r_l2 = _run_eq(gold, good_path, top, os.path.join(td, cname, "good_l2"), ctype, False)
+            assert r_l2["status"] == "PASS", f"[{cname}] Pure L2 false kill! {r_l2}"
+            print(f"  [PASS] {cname} ({top}, {ctype}): full={r_full['tb_source']} | l2={r_l2['tb_source']}")
+
+        print("\n=== [B 组] 故意注入 Bug 自检（禁用预置 TB：必须 100% FAIL，零假 PASS） ===")
+        for i in range(1, 9):
+            cname = f"case{i}"
+            gold = os.path.join(ROOT_DIR, "case", cname, "rtl.v")
+            top = eda.detect_top(gold)
+            src = open(gold, encoding="utf-8").read()
+            ctype = "comb" if cname in comb_cases else "seq"
+            bug_src, desc = _make_buggy_variant(cname, src)
+            bug_path = _write(os.path.join(td, cname, "bug.v"), bug_src)
+
+            r_full = _run_eq(gold, bug_path, top, os.path.join(td, cname, "bug_full"), ctype, True)
+            assert r_full["status"] == "FAIL", f"[{cname}] Full layered FALSE PASS! ({desc}) {r_full}"
+
+            r_l2 = _run_eq(gold, bug_path, top, os.path.join(td, cname, "bug_l2"), ctype, False)
+            assert r_l2["status"] == "FAIL", f"[{cname}] Pure L2 FALSE PASS! ({desc}) {r_l2}"
+            print(f"  [PASS] {cname} ({desc}): full=FAIL({r_full['tb_source']}) | l2=FAIL({r_l2['tb_source']})")
+
+        # Extra B-group check: real v1_baseline/case3/optimized.v overflow sign bug caught by L1 SAT!
+        c3_gold = os.path.join(ROOT_DIR, "case", "case3", "rtl.v")
+        c3_v1 = os.path.join(ROOT_DIR, "out_agent", "v1_baseline", "case3", "optimized.v")
+        if os.path.isfile(c3_v1):
+            r_c3_sat = _run_eq(c3_gold, c3_v1, "fixed_point_subtractor", os.path.join(td, "c3_v1_sat"), "comb", True)
+            assert r_c3_sat["status"] == "FAIL" and r_c3_sat["tb_source"] == "formal-sat", (
+                f"Expected formal-sat to catch case3 v1 overflow bug! got {r_c3_sat}"
+            )
+            print(f"  [PASS] case3_v1_overflow_bug caught by L1 {r_c3_sat['tb_source']}: "
+                  f"{eda.summarize_error_note('equiv', r_c3_sat['summary'])}")
+
+        print("\n=== [C 组] test/ 未知复杂时序盲测模块自检（无预置 TB） ===")
+        blind_specs = [
+            ("hidden_sim_01_fifo_mac.v", "if (acc_en && count == 2'd0)", "if (acc_en && count == 2'd1)"),
+            ("hidden_sim_02_iter_alu.v", "wire [7:0] final_rem = (sign_mode & a_save[7]) ? (~rem_reg + 8'd1) : rem_reg;",
+             "wire [7:0] final_rem = rem_reg;"),
+        ]
+        for fname, old_s, new_s in blind_specs:
+            p = os.path.join(ROOT_DIR, "test", fname)
+            if not os.path.isfile(p):
+                print(f"  [SKIP] {fname} not yet created")
+                continue
+            top = eda.detect_top(p)
+            src = open(p, encoding="utf-8").read()
+            prof = eda.synthesize_and_profile(p, top, os.path.join(td, "blind", top), "base")
+            assert prof["ok"], f"{fname} failed Yosys synthesis: {prof.get('error')}"
+            assert prof["circuit_type"] == "seq", f"{fname} should be seq"
+
+            r_ok = _run_eq(p, p, top, os.path.join(td, "blind", f"{top}_ok"), "seq", True)
+            assert r_ok["status"] == "PASS", f"{fname} self-equiv failed: {r_ok}"
+
+            bug_src = src.replace(old_s, new_s, 1)
+            assert bug_src != src, f"Bug pattern not found in {fname}: {old_s}"
+            bp = _write(os.path.join(td, "blind", f"{top}_bug.v"), bug_src)
+            r_bug = _run_eq(p, bp, top, os.path.join(td, "blind", f"{top}_bug"), "seq", True)
+            assert r_bug["status"] == "FAIL", f"{fname} bug escaped detection! {r_bug}"
+            print(
+                f"  [PASS] {fname} ({top}): area={prof['area']:.3f}, ltp={prof['depth']}, "
+                f"self=PASS({r_ok['tb_source']}), bug=FAIL({r_bug['tb_source']})"
+            )
+
+    print("\n========================================================")
+    print("全部 v3 分层等价验证自检通过（零误杀、零假 PASS）！")
+    print("========================================================")
+
+
+if __name__ == "__main__":
+    test_all()

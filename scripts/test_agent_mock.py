@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-scripts/test_agent_mock.py —— 零 API 消耗的 LangGraph 全链路自动化验收测试
+scripts/test_agent_mock.py —— 零 API 消耗的 LangGraph v2 全链路自动化验收测试
 
 验证内容（全部调用真实 Yosys + iverilog + LangGraph，不消耗任何 LLM API 额度）：
-  1. normal           : 首轮获得真实面积收益，后续无提升触发早停
-  2. syntax_repair    : 综合语法报错 -> 自动触发 repair 分支自修复并成功
-  3. equiv_repair     : VCD 波形等价失败 -> 自动触发 repair 分支自修复并成功
-  4. degrade_rollback : 后续轮次持续等价失败 -> 触发 Best-so-far 安全回滚至 R1 最优解
-  5. profile_comb_seq : 验证 Yosys 画像能准确区分组合电路(case1)与时序电路(case5)
+  1. normal                      : 首轮获得真实面积收益，后续无提升触发早停
+  2. syntax_repair               : 综合语法报错 -> 自动触发 repair 分支自修复并成功
+  3. equiv_repair                : VCD 波形等价失败 -> 自动触发 repair 分支自修复并成功
+  4. degrade_rollback            : 后续轮次持续等价失败 -> 触发 Best-so-far 安全回滚至 R1 最优解
+  5. profile_comb_seq            : 验证 Yosys 画像能准确区分组合电路(case1)与时序电路(case5)
+  6. classifier_all_cases        : 静态特征分类器在 case1~case8 的通用方向命中与无硬编码检查
+  7. extract_verilog_plan_code   : Plan-then-Code 带分析前缀/多代码块/无围栏/截断提取单测
+  8. depth_fix_flow              : near_best -> depth_fix -> NEW BEST 完整状态机流转验证
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import time
@@ -21,11 +25,18 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from agent import eda, graph  # noqa: E402
+from agent import classifier, eda, graph, llm_client  # noqa: E402
 from agent.state import OptState  # noqa: E402
 
 
-def _run_mock(case_name: str, mock_mode: str, td: str, max_rounds: int = 3, max_repairs: int = 2) -> OptState:
+def _run_mock(
+    case_name: str,
+    mock_mode: str,
+    td: str,
+    max_rounds: int = 3,
+    max_repairs: int = 2,
+    strategy: str = "langgraph_v2",
+) -> OptState:
     baseline = os.path.join(ROOT_DIR, "case", case_name, "rtl.v")
     init: OptState = {
         "case_name": case_name,
@@ -39,17 +50,134 @@ def _run_mock(case_name: str, mock_mode: str, td: str, max_rounds: int = 3, max_
         "max_total_tokens": 30000,
         "mock_mode": mock_mode,
         "exp_tag": f"mock_{mock_mode}",
-        "strategy": "langgraph_v1",
+        "strategy": strategy,
         "record_csv": False,
         "start_time": time.time(),
     }
     return graph.run_single_case(init)
 
 
+def test_classifier_all_cases(td: str) -> None:
+    print("\n=== [Test 6/8] classifier_all_cases (静态分类器通用命中 + 无硬编码审查) ===")
+    expected = {
+        "case1": "A",
+        "case2": "B",
+        "case3": "C",
+        "case4": "D",
+        "case5": "B",
+        "case6": "E",
+        "case7": "D",
+        "case8": "E",
+    }
+
+    # Anti-hardcoding audit on classifier.py and prompts.py
+    forbidden = [
+        "barrel_shifter", "fp_rounding", "fixed_point_subtractor", "div_16bit",
+        "verified_accu", "LIFObuffer", "verified_adder_64bit", "verified_radix2_div",
+        "case1", "case2", "case3", "case4", "case5", "case6", "case7", "case8",
+    ]
+    for rel in ("agent/classifier.py", "agent/prompts.py"):
+        src = open(os.path.join(ROOT_DIR, rel), encoding="utf-8").read()
+        for token in forbidden:
+            assert not re.search(rf"\b{re.escape(token)}\b", src, re.I), (
+                f"Hardcoded identifier '{token}' found in {rel}!"
+            )
+
+    for cname, req_tag in expected.items():
+        rtl_path = os.path.join(ROOT_DIR, "case", cname, "rtl.v")
+        top = eda.detect_top(rtl_path)
+        rtl_src = open(rtl_path, encoding="utf-8", errors="replace").read()
+        prof = eda.synthesize_and_profile(rtl_path, top, os.path.join(td, "cls", cname), "base")
+        assert prof["ok"], f"{cname} baseline synth failed: {prof.get('error')}"
+        cls = classifier.classify_circuit(
+            rtl_source=rtl_src,
+            circuit_type=prof["circuit_type"],
+            top_cells=prof.get("all_cells", prof["top_cells"]),
+            total_area=prof["area"],
+            depth=prof["depth"],
+            ltp_steps=prof.get("ltp_steps", []),
+        )
+        print(f"  - {cname} ({top}, {prof['circuit_type']}): tags={cls['tags']} | scores={cls['scores']}")
+        assert req_tag in cls["tags"], f"{cname} expected tag '{req_tag}', got {cls['tags']} (scores={cls['scores']})"
+    print("[PASS] classifier_all_cases: 全部 8 个用例通用方向命中且零硬编码！")
+
+
+def test_extract_verilog_plan_then_code() -> None:
+    print("\n=== [Test 7/8] extract_verilog_plan_then_code (Plan-then-Code 提取加固) ===")
+    # 1. Chinese plan + single fenced verilog block
+    t1 = (
+        "优化计划：\n"
+        "1. 发现 7 个退化选择器，改为与门。\n"
+        "2. 保留平衡树确保 ltp <= 3。\n"
+        "```verilog\n"
+        "module demo_top(input a, output b);\n"
+        "  assign b = a;\n"
+        "endmodule\n"
+        "```\n"
+    )
+    ok1, code1, err1 = llm_client.extract_verilog_safe(t1, "demo_top")
+    assert ok1 and "module demo_top" in code1 and "优化计划" not in code1, (ok1, err1, code1)
+
+    # 2. Small snippet block inside plan + full module block at end
+    t2 = (
+        "优化思路：把下面语句\n"
+        "```verilog\n"
+        "wire x = a & b;\n"
+        "```\n"
+        "重构为完整模块：\n"
+        "```verilog\n"
+        "module demo_top(input a, input b, output y);\n"
+        "  assign y = a & b;\n"
+        "endmodule\n"
+        "```\n"
+    )
+    ok2, code2, err2 = llm_client.extract_verilog_safe(t2, "demo_top")
+    assert ok2 and "module demo_top" in code2 and "endmodule" in code2, (ok2, err2, code2)
+
+    # 3. Full module block followed by trailing non-module snippet
+    t3 = (
+        "```verilog\n"
+        "module demo_top(input a, output y);\n"
+        "  assign y = ~a;\n"
+        "endmodule\n"
+        "```\n"
+        "补充说明片段：\n"
+        "```text\n"
+        "assign y = ~a;\n"
+        "```\n"
+    )
+    ok3, code3, err3 = llm_client.extract_verilog_safe(t3, "demo_top")
+    assert ok3 and "module demo_top" in code3 and "endmodule" in code3, (ok3, err3, code3)
+
+    # 4. Unfenced raw module surrounded by Chinese prose
+    t4 = (
+        "以下是优化后的完整代码：\n"
+        "module demo_top(input a, output y);\n"
+        "  assign y = a;\n"
+        "endmodule\n"
+        "以上已完成等价性核对。\n"
+    )
+    ok4, code4, err4 = llm_client.extract_verilog_safe(t4, "demo_top")
+    assert ok4 and code4.startswith("module demo_top") and code4.endswith("endmodule"), (ok4, err4, code4)
+
+    # 5. Truncated code missing endmodule must fail cleanly
+    t5 = (
+        "优化计划：重构模块。\n"
+        "```verilog\n"
+        "module demo_top(input a, output y);\n"
+        "  assign y = a;\n"
+        "```\n"
+    )
+    ok5, _code5, err5 = llm_client.extract_verilog_safe(t5, "demo_top")
+    assert not ok5 and "endmodule" in err5, (ok5, err5)
+
+    print("[PASS] extract_verilog_plan_then_code: 5/5 提取边界用例全部通过！")
+
+
 def test_scenarios() -> None:
     with tempfile.TemporaryDirectory(prefix="agent_mock_test_") as td:
         # 1. normal
-        print("\n=== [Test 1/5] normal (优化 + 早停收敛) ===")
+        print("\n=== [Test 1/8] normal (优化 + 早停收敛) ===")
         st1 = _run_mock("case1", "normal", td, max_rounds=4, max_repairs=1)
         assert st1["accepted"], f"Expected accepted=True, got {st1.get('accepted')}"
         assert st1["best_area"] < st1["base_area"], f"Expected area down: {st1['best_area']} vs {st1['base_area']}"
@@ -60,7 +188,7 @@ def test_scenarios() -> None:
         print(f"[PASS] normal: area {st1['base_area']:.3f}->{st1['best_area']:.3f}, stop={st1['stop_reason']}")
 
         # 2. syntax_repair
-        print("\n=== [Test 2/5] syntax_repair (综合语法错误自修复) ===")
+        print("\n=== [Test 2/8] syntax_repair (综合语法错误自修复) ===")
         st2 = _run_mock("case1", "syntax_repair", td, max_rounds=1, max_repairs=2)
         statuses2 = [h["status"] for h in st2["history"]]
         assert "SYNTH_FAIL" in statuses2, f"Expected SYNTH_FAIL in history, got {statuses2}"
@@ -69,7 +197,7 @@ def test_scenarios() -> None:
         print(f"[PASS] syntax_repair: history={statuses2}, area={st2['best_area']:.3f}")
 
         # 3. equiv_repair
-        print("\n=== [Test 3/5] equiv_repair (等价性失败自修复) ===")
+        print("\n=== [Test 3/8] equiv_repair (等价性失败自修复) ===")
         st3 = _run_mock("case1", "equiv_repair", td, max_rounds=1, max_repairs=2)
         statuses3 = [h["status"] for h in st3["history"]]
         assert "EQUIV_FAIL" in statuses3, f"Expected EQUIV_FAIL in history, got {statuses3}"
@@ -78,7 +206,7 @@ def test_scenarios() -> None:
         print(f"[PASS] equiv_repair: history={statuses3}, area={st3['best_area']:.3f}")
 
         # 4. degrade_rollback
-        print("\n=== [Test 4/5] degrade_rollback (后续轮次失败 -> Best-so-far 安全回滚) ===")
+        print("\n=== [Test 4/8] degrade_rollback (后续轮次失败 -> Best-so-far 安全回滚) ===")
         st4 = _run_mock("case1", "degrade_rollback", td, max_rounds=2, max_repairs=1)
         assert st4["accepted"] and st4["best_round"] == 1, f"Expected rollback to round 1: best_round={st4['best_round']}"
         emitted = open(st4["final_rtl_path"], encoding="utf-8").read()
@@ -86,7 +214,7 @@ def test_scenarios() -> None:
         print(f"[PASS] degrade_rollback: kept round 1 best area={st4['best_area']:.3f}, final RTL verified clean")
 
         # 5. comb vs seq profiling
-        print("\n=== [Test 5/5] profile_comb_seq (组合/时序电路画像识别) ===")
+        print("\n=== [Test 5/8] profile_comb_seq (组合/时序电路画像识别) ===")
         p1 = eda.synthesize_and_profile(
             os.path.join(ROOT_DIR, "case", "case1", "rtl.v"),
             "barrel_shifter",
@@ -101,11 +229,71 @@ def test_scenarios() -> None:
         )
         assert p1["ok"] and p1["circuit_type"] == "comb", f"case1 should be comb: {p1}"
         assert p5["ok"] and p5["circuit_type"] == "seq" and len(p5["top_cells"]) > 0, f"case5 should be seq: {p5}"
-        print(f"[PASS] profile_comb_seq: case1={p1['circuit_type']} (area={p1['area']:.3f}), "
-              f"case5={p5['circuit_type']} (area={p5['area']:.3f}, cells={len(p5['top_cells'])})")
+        print(
+            f"[PASS] profile_comb_seq: case1={p1['circuit_type']} (area={p1['area']:.3f}), "
+            f"case5={p5['circuit_type']} (area={p5['area']:.3f}, cells={len(p5['top_cells'])})"
+        )
+
+        # 6. classifier across all 8 cases + anti-hardcode audit
+        test_classifier_all_cases(td)
+
+        # 7. extract_verilog_safe robustness
+        test_extract_verilog_plan_then_code()
+
+        # 8. near_best -> depth_fix -> NEW BEST
+        print("\n=== [Test 8/9] depth_fix_flow (near_best -> depth_fix -> NEW BEST) ===")
+        st8 = _run_mock("case1", "depth_fix", td, max_rounds=3, max_repairs=1)
+        hist8 = st8["history"]
+        assert len(hist8) >= 2, f"Expected >=2 rounds in history, got {hist8}"
+        r1, r2 = hist8[0], hist8[1]
+        assert r1["status"] == "PASS" and r1["area"] < st8["base_area"] and r1["depth"] > st8["base_depth"], (
+            f"R1 should be lower-area near_best above base_depth: {r1} vs base area={st8['base_area']}, ltp={st8['base_depth']}"
+        )
+        assert "near_best" in r1["note"], f"Expected near_best note on R1, got {r1}"
+        assert r2["mode"] == "depth_fix", f"Expected R2 mode=depth_fix, got {r2}"
+        assert "NEW BEST" in r2["note"], f"Expected NEW BEST on R2, got {r2}"
+        assert st8["accepted"] and st8["best_round"] == 2
+        assert st8["best_depth"] <= st8["base_depth"] and st8["best_area"] < st8["base_area"]
+        assert st8["best_equiv"] == "PASS"
+        print(
+            f"[PASS] depth_fix_flow: R1 area={r1['area']:.3f} ltp={r1['depth']}>{st8['base_depth']} (near_best) -> "
+            f"R2 depth_fix area={r2['area']:.3f} ltp={r2['depth']}<={st8['base_depth']} (NEW BEST)"
+        )
+
+        # 9. portfolio 2-way selection flow
+        print("\n=== [Test 9/9] portfolio_flow (2路正交探索择优) ===")
+        baseline9 = os.path.join(ROOT_DIR, "case", "case1", "rtl.v")
+        init9: OptState = {
+            "case_name": "case1",
+            "baseline_path": baseline9,
+            "outdir": os.path.join(td, "out_portfolio"),
+            "work_dir": os.path.join(td, "work_portfolio"),
+            "equiv_tb_mode": "auto",
+            "enable_formal": True,
+            "enable_portfolio": True,
+            "max_rounds": 1,
+            "max_repairs": 1,
+            "patience": 2,
+            "max_total_tokens": 30000,
+            "mock_mode": "portfolio",
+            "exp_tag": "mock_portfolio",
+            "strategy": "langgraph_v3",
+            "record_csv": False,
+            "start_time": time.time(),
+        }
+        st9 = graph.run_single_case(init9)
+        assert st9["portfolio_used"] is True
+        assert st9["accepted"] and st9["best_area"] < st9["base_area"] and st9["best_depth"] <= st9["base_depth"]
+        assert st9["llm_calls"] == 2, f"Expected 2 portfolio LLM calls in R1, got {st9['llm_calls']}"
+        modes9 = [h["mode"] for h in st9["history"]]
+        assert "portfolio_A" in modes9, f"Expected loser portfolio_A recorded in history, got {modes9}"
+        print(
+            f"[PASS] portfolio_flow: area {st9['base_area']:.3f}->{st9['best_area']:.3f}, "
+            f"equiv={st9['equiv_tb_source']}, calls={st9['llm_calls']}, history_modes={modes9}"
+        )
 
     print("\n========================================================")
-    print("全部 5 项 LangGraph 闭环验收测试通过（0 Token 消耗）！")
+    print("全部 9 项 LangGraph v3 闭环验收测试通过（0 Token 消耗）！")
     print("========================================================")
 
 

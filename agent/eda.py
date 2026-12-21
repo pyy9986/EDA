@@ -234,6 +234,8 @@ def synthesize_and_profile(
         "depth": depth,
         "circuit_type": circuit_type,
         "top_cells": top_cells[:10],
+        "all_cells": top_cells,
+        "ltp_steps": ltp_steps,
         "summary": "\n".join(summary_lines),
         "log_path": log_path,
     }
@@ -248,8 +250,11 @@ def check_equivalence(
     equiv_tb_mode: str = "file",
     env_file: str = ".env",
     timeout: int = 120,
+    circuit_type: str = "auto",
+    enable_formal: bool = True,
+    formal_timeout: int = 12,
 ) -> dict[str, Any]:
-    """Run equiv_agent.py and return structured status + concise mismatch summary."""
+    """Run layered equiv_agent.py (L0/L1/L2) and return structured status + summary."""
     os.makedirs(equiv_dir, exist_ok=True)
     eq_log = os.path.join(equiv_dir, "equiv.log")
 
@@ -277,7 +282,11 @@ def check_equivalence(
         "--outdir", os.path.abspath(equiv_dir),
         "--prompt", os.path.join(ROOT_DIR, "prompts", "equiv_tb.md"),
         "--env-file", os.path.abspath(env_file),
+        "--circuit-type", circuit_type or "auto",
+        "--formal-timeout", str(int(formal_timeout)),
     ]
+    if not enable_formal:
+        cmd.append("--no-formal")
     effective_mode = equiv_tb_mode
     if equiv_tb_mode == "file" and tb_file and os.path.isfile(tb_file):
         cmd.extend(["--tb-file", os.path.abspath(tb_file)])
@@ -341,6 +350,9 @@ def check_equivalence(
     }
 
 
+NEAR_BEST_DEPTH_MARGIN = 6
+
+
 def is_better_candidate(
     cand_area: float,
     cand_depth: int,
@@ -356,3 +368,50 @@ def is_better_candidate(
     if cand_area <= best_area * 1.005 and cand_depth < best_depth:
         return True, "depth_improved"
     return False, "no_improvement"
+
+
+def is_near_best_candidate(
+    cand_area: float,
+    cand_depth: int,
+    best_area: float,
+    base_depth: int,
+    near_best_area: float | None,
+    near_best_depth: int | None,
+    depth_margin: int = NEAR_BEST_DEPTH_MARGIN,
+) -> tuple[bool, str]:
+    """Check whether a verified candidate merits Pareto caching for targeted depth_fix."""
+    if cand_depth <= base_depth or cand_depth > base_depth + depth_margin:
+        return False, "depth_out_of_near_window"
+    if cand_area >= best_area * 0.995:
+        return False, "area_not_better_enough"
+    if near_best_area is None or near_best_depth is None:
+        return True, "first_near_best"
+    if cand_depth < near_best_depth and cand_area <= near_best_area * 1.03:
+        return True, "near_depth_improved"
+    if cand_area < near_best_area - 1e-6 and cand_depth <= near_best_depth:
+        return True, "near_area_improved"
+    if cand_area < near_best_area * 0.95:
+        return True, "near_area_breakthrough"
+    return False, "near_no_improvement"
+
+
+def summarize_error_note(stage: str, err: str, max_chars: int = 160) -> str:
+    """Extract the highest-signal 1-2 lines from synthesis/equivalence failures."""
+    lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
+    if not lines:
+        return stage or "error"
+    if stage == "equiv":
+        hits = [
+            ln for ln in lines
+            if re.search(r"首次差异|反例|Counterexample|缺失|FAIL|ERROR|trigger", ln, re.I)
+        ]
+        picked = hits[:2] if hits else lines[:2]
+        text = " | ".join(picked)
+    elif stage == "synthesis":
+        hits = [ln for ln in lines if re.search(r"\bERROR\b|syntax error|Parser error|Failed", ln, re.I)]
+        text = hits[0] if hits else lines[0]
+    else:
+        text = lines[0]
+    if len(text) > max_chars:
+        text = text[:max_chars - 3] + "..."
+    return text

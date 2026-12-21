@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 """
-equiv_agent.py —— LLM 辅助的等价性验证（★ 学生可修改）
+equiv_agent.py —— 分层等价性验证引擎（v3：L0 结构 + L1 形式化 + L2 增强仿真）
 
-思路：不再依赖 yosys 形式化（miter+sat 对 $mul 等复杂单元不可靠），
-改为**仿真对比**：
-  1) 用 yosys 提取顶层端口（名字/方向/位宽），先做结构一致性检查；
-  2) 取一个"激励 testbench"（三选一：预置 tb 文件 / LLM 生成 / 内置确定性激励），
-     它只驱动顶层端口并 dump 波形；
-  3) 把同一份 testbench 分别与 gold / opt 两版 RTL 一起用 iverilog 仿真（两版模块名相同，
-     分开编译互不冲突），各产生一份 VCD 波形；
-  4) 在 Python 里逐时刻比对输出端口的波形：完全一致 -> PASS，否则 FAIL 并报首次差异。
-
-testbench 来源优先级：`--tb-file`（预置） > `--no-llm`（内置） > LLM（默认）；
-任何一级编译/仿真失败或未 dump 出输出端口，都会自动降级到下一级（最终兜底=内置激励）。
-
-用法：
-  python3 equiv_agent.py --gold base.v --opt optimized.v --top barrel_shifter \
-      --outdir work/equiv [--tb-file case/tb/case1_tb.v] [--no-llm] [--prompt ...]
+验证层级：
+  L0 结构检查：Yosys 提取顶层端口，严格校验模块名、端口名、方向与位宽一致；
+  L1 形式化快速通道（带超时保护，未决/超时自动无感回退 L2）：
+     - 纯组合电路：先跑 `equiv_make + equiv_simple`；未决则跑 `miter + sat -verify`；
+                   若 SAT 给出反例则判定 FAIL 并输出反例摘要，杜绝仿真漏检溢出/边界 Bug。
+     - 时序电路：尝试轻量 `equiv_induct`；通过则直接 PASS，否则无缝回退 L2。
+  L2 增强仿真比对（Icarus Verilog + VCD）：
+     - 预置 `--tb-file` > LLM 生成（可选） > 增强版确定性自动 TB（`--no-llm`）。
+     - 自动识别时钟、复位信号、复位极性（高/低有效）与使能信号，
+       覆盖复位保持、复位释放、边界/符号/等值/互补向量、二次复位脉冲、低使能保持与多周期随机激励。
 
 退出码：0=等价(PASS)，2=不等价(FAIL)，3=无法判定(ERROR)。
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -29,21 +26,16 @@ import subprocess
 import sys
 import tempfile
 
-# 复用 llm_agent.py 的配置解析与 call_llm 调用（学生改 LLM 相关只需看 llm_agent.py）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from llm_agent import resolve_config, call_llm  # noqa: E402
 import ui_text as ui  # noqa: E402
 import tools  # noqa: E402
 
-_EP = ui.get("prefix.equiv")          # [equiv]
-_EEP = ui.get("prefix.equiv_err")     # [equiv][ERROR]
+_EP = ui.get("prefix.equiv")
+_EEP = ui.get("prefix.equiv_err")
 
 
 def _tag() -> str:
-    """啰嗦模式下返回调用点 "文件:行号 > "，否则空串。
-
-    loc(3)：跳过 _tag 和 log()/fail() 两层，落到真正发起日志的那一行。
-    """
     return f"{ui.loc(3)} > " if ui.VERBOSE else ""
 
 
@@ -56,32 +48,49 @@ def fail(msg: str, **kw) -> None:
     sys.exit(3)
 
 
-# 本机工具路径：tools.env > 环境变量（未配置时在 main 里报错提示）
 YOSYS_BIN = tools.get("YOSYS_BIN")
 IVERILOG_BIN = tools.get("IVERILOG_BIN", "iverilog")
 VVP_BIN = tools.get("VVP_BIN", "vvp")
 
-# 仿真步数与随机种子（固定，保证可复现）
-AUTO_STIM_STEPS = 300
+AUTO_COMB_RAND_STEPS = 400
+AUTO_SEQ_RAND_STEPS = 360
 AUTO_STIM_SEED = 0xDEADBEEF
 
 
+def _strip_comments(code: str) -> str:
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    code = re.sub(r"//.*", "", code)
+    return code
+
+
+def _detect_circuit_type(rtl_src: str) -> str:
+    clean = _strip_comments(rtl_src)
+    if re.search(r"\balways(?:_ff)?\s*@\s*\([^)]*(?:posedge|negedge)", clean, re.I):
+        return "seq"
+    return "comb"
+
+
 # ---------------------------------------------------------------------------
-# 1) 端口提取与结构检查
+# L0) 端口提取与结构检查
 # ---------------------------------------------------------------------------
 def yosys_ports(rtl: str, top: str, yosys_bin: str = YOSYS_BIN) -> dict:
     """用 yosys write_json 提取顶层端口 -> {name: (direction, width)}。"""
     with tempfile.TemporaryDirectory() as td:
         jf = os.path.join(td, "netlist.json")
-        rtl_ys = rtl.replace("\\", "/")
+        rtl_ys = os.path.abspath(rtl).replace("\\", "/")
         jf_ys = jf.replace("\\", "/")
         script = (
             f"read_verilog -sv {rtl_ys}; hierarchy -top {top}; proc; "
             f"write_json {jf_ys}"
         )
-        p = subprocess.run([yosys_bin, "-q", "-p", script],
-                           capture_output=True, text=True,
-                           env=tools.yosys_env(yosys_bin))
+        p = subprocess.run(
+            [yosys_bin, "-q", "-p", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=tools.yosys_env(yosys_bin),
+        )
         if p.returncode != 0 or not os.path.isfile(jf):
             fail(ui.get("equiv.err_yosys_ports"), err=p.stderr[-400:])
         data = json.load(open(jf, encoding="utf-8"))
@@ -115,15 +124,166 @@ def check_ports(gold: dict, opt: dict) -> list:
 
 
 # ---------------------------------------------------------------------------
-# 2) 预置 testbench 载入 + 仿真
+# L1) Yosys 形式化快速通道（comb: equiv_simple + sat; seq: equiv_induct）
+# ---------------------------------------------------------------------------
+def _parse_sat_counterexample(output: str, out_names: list[str]) -> list[str]:
+    """Extract concise input/output assignments from a Yosys SAT FAIL table."""
+    lines = output.splitlines()
+    start_idx = None
+    for i, ln in enumerate(lines):
+        if "SAT proof finished - model found: FAIL!" in ln:
+            start_idx = i
+            break
+    if start_idx is None:
+        return ["SAT 发现反例，但未能解析信号表"]
+
+    rows: list[tuple[str, str, str, str]] = []
+    row_re = re.compile(r"^\s*\\?(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$")
+    for ln in lines[start_idx + 1:]:
+        if ln.startswith("ERROR:") or ln.startswith("Warnings:") or ln.startswith("End of script"):
+            break
+        if "Signal Name" in ln or set(ln.strip()) <= {"-", " "}:
+            continue
+        m = row_re.match(ln)
+        if m:
+            sig, dec_v, hex_v, bin_v = m.group(1), m.group(2), m.group(3), m.group(4)
+            rows.append((sig, dec_v, hex_v, bin_v))
+
+    details: list[str] = []
+    gold_map: dict[str, tuple[str, str]] = {}
+    gate_map: dict[str, tuple[str, str]] = {}
+    in_items: list[str] = []
+
+    for sig, dec_v, hex_v, bin_v in rows:
+        if sig == "trigger":
+            continue
+        if sig.startswith("gold_"):
+            gold_map[sig[5:]] = (hex_v, bin_v)
+        elif sig.startswith("gate_"):
+            gate_map[sig[5:]] = (hex_v, bin_v)
+        elif sig.startswith("in_"):
+            in_items.append(f"{sig[3:]}=0x{hex_v}")
+
+    if in_items:
+        details.append("反例输入: " + ", ".join(in_items[:8]))
+
+    mismatch_found = False
+    for name in out_names:
+        g_val = gold_map.get(name)
+        o_val = gate_map.get(name)
+        if g_val and o_val and g_val != o_val:
+            mismatch_found = True
+            details.append(f"端口 {name}: 首次差异 (SAT反例) gold=0x{g_val[0]} opt=0x{o_val[0]}")
+    if not mismatch_found:
+        for name in sorted(set(gold_map) & set(gate_map)):
+            if gold_map[name] != gate_map[name]:
+                mismatch_found = True
+                details.append(
+                    f"端口 {name}: 首次差异 (SAT反例) gold=0x{gold_map[name][0]} opt=0x{gate_map[name][0]}"
+                )
+    if not details:
+        details.append("SAT 反例: trigger=1（存在输入组合使 gold 与 opt 输出不一致）")
+    return details
+
+
+def _run_yosys_script(script: str, timeout: int, yosys_bin: str = YOSYS_BIN) -> tuple[bool, int, str]:
+    try:
+        p = subprocess.run(
+            [yosys_bin, "-p", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=tools.yosys_env(yosys_bin),
+            timeout=timeout,
+        )
+        return True, p.returncode, p.stdout + "\n" + p.stderr
+    except subprocess.TimeoutExpired:
+        return False, -1, f"TIMEOUT after {timeout}s"
+
+
+def run_formal_equiv(
+    gold_rtl: str,
+    opt_rtl: str,
+    top: str,
+    circuit_type: str,
+    out_names: list[str],
+    formal_timeout: int = 12,
+    yosys_bin: str = YOSYS_BIN,
+) -> tuple[str, str, list[str]]:
+    """Run L1 Yosys formal check.
+
+    Returns (verdict, source, details) where verdict in {"PASS", "FAIL", "INCONCLUSIVE"}.
+    """
+    gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
+    opt_ys = os.path.abspath(opt_rtl).replace("\\", "/")
+    env_timeout = max(3, int(formal_timeout))
+
+    if circuit_type == "comb":
+        # L1a: Fast structural equivalence proof (equiv_simple)
+        sc_simple = (
+            f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"rename {top} gold; design -stash gold_d; design -reset; "
+            f"read_verilog -sv {opt_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"rename {top} gate; design -copy-from gold_d -as gold gold; "
+            f"equiv_make gold gate equiv; prep -top equiv; equiv_simple -short 10; "
+            f"equiv_status -assert"
+        )
+        finished, rc, out = _run_yosys_script(sc_simple, timeout=min(5, env_timeout), yosys_bin=yosys_bin)
+        if finished and rc == 0:
+            return (
+                "PASS",
+                "formal-equiv_simple",
+                [f"全部输出端口 {out_names} 已通过 Yosys `equiv_simple` 形式化等价证明（零漏检）。"],
+            )
+
+        # L1b: Full SAT equivalence check with -ignore_gold_x (handles don't-care default: x)
+        sc_sat = (
+            f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"rename {top} gold; design -stash gold_d; design -reset; "
+            f"read_verilog -sv {opt_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"rename {top} gate; design -copy-from gold_d -as gold gold; "
+            f"miter -equiv -flatten -ignore_gold_x -make_outputs -make_outcmp gold gate miter; "
+            f"sat -verify -set-def-inputs -prove trigger 0 -show-inputs -show-outputs miter"
+        )
+        finished, rc, out = _run_yosys_script(sc_sat, timeout=env_timeout, yosys_bin=yosys_bin)
+        if not finished:
+            return "INCONCLUSIVE", "formal-sat-timeout", [out]
+        if rc == 0 and "SAT proof finished - no model found: SUCCESS!" in out:
+            return (
+                "PASS",
+                "formal-sat",
+                [f"全部输出端口 {out_names} 已通过 Yosys `miter + sat -verify` 数学级等价证明（100% 穷举）。"],
+            )
+        if "SAT proof finished - model found: FAIL!" in out:
+            details = _parse_sat_counterexample(out, out_names)
+            return "FAIL", "formal-sat", details
+        return "INCONCLUSIVE", "formal-sat-err", [f"SAT 未决 (rc={rc})，自动回退 L2 仿真"]
+
+    # Sequential lightweight induction check (PASS only; any non-zero/timeout falls back to L2)
+    sc_induct = (
+        f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; async2sync; "
+        f"rename {top} gold; design -stash gold_d; design -reset; "
+        f"read_verilog -sv {opt_ys}; hierarchy -top {top}; proc; flatten; opt; async2sync; "
+        f"rename {top} gate; design -copy-from gold_d -as gold gold; "
+        f"equiv_make gold gate equiv; prep -top equiv; equiv_simple -short 5; "
+        f"equiv_induct -seq 10; equiv_status -assert"
+    )
+    finished, rc, out = _run_yosys_script(sc_induct, timeout=min(8, env_timeout), yosys_bin=yosys_bin)
+    if finished and rc == 0:
+        return (
+            "PASS",
+            "formal-equiv_induct",
+            [f"全部输出端口 {out_names} 已通过 Yosys `equiv_induct` 时序归纳等价证明。"],
+        )
+    reason = "超时" if not finished else f"未决 (rc={rc})"
+    return "INCONCLUSIVE", "formal-induct-fallback", [f"时序形式化 {reason}，自动回退 L2 增强仿真"]
+
+
+# ---------------------------------------------------------------------------
+# L2) 预置 testbench 载入 + 仿真
 # ---------------------------------------------------------------------------
 def load_preset_tb(path: str) -> str:
-    """载入预置激励 testbench，替换占位符。
-
-    兼容两种写法：
-      - 平铺占位符 `__VCD__` / `__SEED__`（与 case/tb/case*_tb.v 一致）
-      - 直接用宏 `` `VCD_PATH ``（本 agent 的写法）
-    """
     text = open(path, encoding="utf-8").read()
     text = text.replace('"__VCD__"', "`VCD_PATH")
     text = text.replace("__VCD__", "`VCD_PATH")
@@ -137,37 +297,37 @@ def extract_code_block(text: str) -> str:
 
 
 def run_sim(tb: str, rtl: str, vcd: str, workdir: str, label: str):
-    """编译并运行一组 (tb + rtl)，返回 (ok, vcd路径, 日志)。"""
     vvp = os.path.join(workdir, f"sim_{label}.vvp")
     inc = os.path.join(workdir, f"inc_{label}.log")
     vcd_arg = vcd.replace("\\", "/")
     cmd_cc = [IVERILOG_BIN, "-g2012", f'-DVCD_PATH="{vcd_arg}"', "-o", vvp, tb, rtl]
-    p1 = subprocess.run(cmd_cc, capture_output=True, text=True)
-    log = p1.stdout + p1.stderr
+    p1 = subprocess.run(cmd_cc, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    sim_log = p1.stdout + p1.stderr
     if p1.returncode != 0:
-        return False, vcd, ui.fill(ui.get("equiv.err_compile"), log=log[-600:])
-    p2 = subprocess.run([VVP_BIN, vvp], capture_output=True, text=True, cwd=workdir)
-    log += p2.stdout + p2.stderr
-    # 把编译/仿真日志落盘，便于排查
-    open(inc, "w", encoding="utf-8").write(log)
+        return False, vcd, ui.fill(ui.get("equiv.err_compile"), log=sim_log[-600:])
+    p2 = subprocess.run(
+        [VVP_BIN, vvp],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=workdir,
+    )
+    sim_log += p2.stdout + p2.stderr
+    open(inc, "w", encoding="utf-8").write(sim_log)
     if p2.returncode != 0:
-        return False, vcd, ui.fill(ui.get("equiv.err_vvp"), log=log[-600:])
+        return False, vcd, ui.fill(ui.get("equiv.err_vvp"), log=sim_log[-600:])
     if not os.path.isfile(vcd):
         return False, vcd, ui.get("equiv.err_no_vcd")
-    return True, vcd, log
+    return True, vcd, sim_log
 
 
 # ---------------------------------------------------------------------------
-# 3) VCD 解析与波形比对
+# VCD 解析与波形比对
 # ---------------------------------------------------------------------------
 def parse_vcd(path: str) -> dict:
-    """解析 VCD，返回 {signal_name: [(time, normalized_value), ...]}。
-
-    优先采用 dut 作用域内的信号；若 testbench 把实例起了不含 "dut" 的名字，
-    则退化为接受全部信号（按名字合并）。
-    """
-    decl = {}         # code -> (name, width, in_dut)
-    events = {}       # code -> [(t, val)]
+    decl = {}
+    events = {}
     scope = []
     t = 0
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -183,7 +343,6 @@ def parse_vcd(path: str) -> dict:
                     scope.pop()
             elif line.startswith("$var"):
                 parts = line.split()
-                # $var <type> <width> <code> <ref> [$end]
                 if len(parts) >= 5:
                     in_dut = bool(scope) and "dut" in scope[-1].lower()
                     decl.setdefault(parts[3], (parts[4], int(parts[2]), in_dut))
@@ -214,7 +373,7 @@ def parse_vcd(path: str) -> dict:
 
 
 def _norm(val: str, meta) -> str:
-    """把 VCD 值归一化（去掉二进制前导零），便于跨仿真比较。"""
+    del meta
     v = val.lower()
     if len(v) == 1 and v in "01xz":
         return v
@@ -223,7 +382,6 @@ def _norm(val: str, meta) -> str:
 
 
 def _canonicalize_events(ev: list) -> list:
-    """将同一仿真时刻的零延迟毛刺合并为该时刻最终稳态值，并折叠相邻重复值。"""
     if not ev:
         return ev
     by_time = []
@@ -240,7 +398,6 @@ def _canonicalize_events(ev: list) -> list:
 
 
 def compare_vcd(gold: dict, opt: dict, out_names: list):
-    """按输出端口逐时刻比对波形（忽略同刻零延迟毛刺与冗余重复转储），返回 (pass, 详情)。"""
     details = []
     ok = True
     for name in out_names:
@@ -258,7 +415,6 @@ def compare_vcd(gold: dict, opt: dict, out_names: list):
             details.append(ui.fill(ui.get("equiv.detail_match"), name=name, n=len(ge)))
             continue
         ok = False
-        # 找首个差异时刻
         for i in range(max(len(ge), len(oe))):
             g = ge[i] if i < len(ge) else None
             o = oe[i] if i < len(oe) else None
@@ -270,57 +426,312 @@ def compare_vcd(gold: dict, opt: dict, out_names: list):
 
 
 # ---------------------------------------------------------------------------
-# 4) 内置确定性激励 testbench（LLM 失败时的降级路径）
+# L2 增强版确定性激励生成器（自动识别时钟、复位极性、使能与边界向量）
 # ---------------------------------------------------------------------------
-def gen_auto_tb(ports: dict, top: str) -> str:
-    """内置确定性激励：组合逻辑随机遍历；带 clk 则产生时钟、可选复位。"""
+def analyze_rtl_signals(ports: dict, gold_src: str = "") -> dict:
+    """Statically detect clock, reset signals (with active-low/high polarity), and enables."""
+    clean = _strip_comments(gold_src) if gold_src else ""
+    ins = [(n, w) for n, (d, w) in ports.items() if d in ("input", "inout")]
+    in_map = {n: w for n, w in ins}
+
+    sens_edges: list[tuple[str, str]] = []
+    for m in re.finditer(r"\balways(?:_ff)?\s*@\s*\(([^)]*)\)", clean, re.I):
+        for em in re.finditer(r"\b(posedge|negedge)\s+([A-Za-z_][A-Za-z0-9_]*)", m.group(1), re.I):
+            sens_edges.append((em.group(1).lower(), em.group(2)))
+
+    # 1. Reset signal detection
+    rst_names: list[str] = []
+    rst_re = re.compile(r"^(?:i_)?(?:a|s)?(?:rst|reset)(?:_?n|_?b|_?l|_?i)?$|_(?:rst|reset)(?:_?n|_?b|_?l)?$", re.I)
+    for n, w in ins:
+        if w == 1 and rst_re.search(n):
+            rst_names.append(n)
+    if not rst_names:
+        # Check second edge signal in sensitivity list
+        uniq_edges = []
+        for _edge, sig in sens_edges:
+            if sig not in uniq_edges and in_map.get(sig) == 1:
+                uniq_edges.append(sig)
+        if len(uniq_edges) >= 2:
+            rst_names.append(uniq_edges[1])
+
+    # 2. Clock detection (prefer edge signal not classified as reset)
+    clk = None
+    for _edge, sig in sens_edges:
+        if sig in in_map and in_map[sig] == 1 and sig not in rst_names:
+            clk = sig
+            break
+    if not clk:
+        clk_re = re.compile(r"^(?:i_)?(?:clk|clock|pclk|aclk|hclk|sys_clk)(?:_?i)?$", re.I)
+        for n, w in ins:
+            if w == 1 and clk_re.search(n) and n not in rst_names:
+                clk = n
+                break
+
+    # 3. Reset polarity detection: True => active-low, False => active-high
+    rst_info: list[tuple[str, bool]] = []
+    for rn in rst_names:
+        active_low: bool | None = None
+        # Priority 1: sensitivity edge
+        for edge, sig in sens_edges:
+            if sig == rn:
+                active_low = (edge == "negedge")
+                break
+        # Priority 2: conditional checks in RTL body
+        if active_low is None and clean:
+            rn_esc = re.escape(rn)
+            low_hits = len(re.findall(rf"\bif\s*\(\s*[!~]\s*{rn_esc}\b", clean))
+            low_hits += len(re.findall(rf"\bif\s*\(\s*{rn_esc}\s*==\s*(?:\d+'[bdh])?0+\b", clean))
+            low_hits += len(re.findall(rf"[!~]\s*{rn_esc}\s*\?", clean))
+            high_hits = len(re.findall(rf"\bif\s*\(\s*{rn_esc}\s*\)", clean))
+            high_hits += len(re.findall(rf"\bif\s*\(\s*{rn_esc}\s*==\s*(?:\d+'[bdh])?0*1\b", clean))
+            high_hits += len(re.findall(rf"(?:^|[;:\s\(\&\|]){rn_esc}\s*\?", clean))
+            if low_hits > high_hits:
+                active_low = True
+            elif high_hits > low_hits:
+                active_low = False
+        # Priority 3: port naming convention
+        if active_low is None:
+            active_low = bool(re.search(r"(?i)(?:_n|_b|_l|rstn|resetn)$", rn))
+        rst_info.append((rn, active_low))
+
+    # 4. Enable / handshake signals
+    en_re = re.compile(r"^(?:i_)?(?:en|ena|enable|ce|clk_en|wr_en|rd_en|we|re)(?:_?i)?$", re.I)
+    hs_re = re.compile(r"(?i)(?:valid|ready|start|go|req|ack|push|pop|load|clr|clear|rw)")
+    en_sigs = [n for n, w in ins if w == 1 and n != clk and n not in rst_names and en_re.search(n)]
+    hs_sigs = [
+        n for n, w in ins
+        if w == 1 and n != clk and n not in rst_names and n not in en_sigs and hs_re.search(n)
+    ]
+
+    return {
+        "clk": clk,
+        "resets": rst_info,         # [(name, active_low)]
+        "enables": en_sigs,         # pure gating enables (forced 1 during reset)
+        "handshakes": hs_sigs,      # valid/ready/start/rw controls
+    }
+
+
+def _corner_literal(width: int, idx: int) -> str:
+    """Return a Verilog literal exercising classic boundary patterns for a given width."""
+    if width <= 0:
+        return "1'b0"
+    if width == 1:
+        return "1'b0" if (idx % 2 == 0) else "1'b1"
+    all_ones = (1 << width) - 1
+    msb_only = 1 << (width - 1)
+    max_pos = msb_only - 1
+    alt_55 = int(("01" * ((width + 1) // 2))[-width:], 2)
+    alt_aa = int(("10" * ((width + 1) // 2))[-width:], 2)
+    vals = [
+        0,
+        all_ones,
+        1,
+        2 if width >= 2 else 1,
+        msb_only,
+        max_pos,
+        alt_55,
+        alt_aa,
+        all_ones - 1,
+        msb_only | 1,
+        max_pos ^ 1,
+        (1 << (width // 2)),
+    ]
+    v = vals[idx % len(vals)] & all_ones
+    return f"{width}'h{v:X}"
+
+
+def gen_auto_tb(ports: dict, top: str, gold_src: str = "") -> str:
+    """Enhanced deterministic testbench with reset-polarity, enable, and corner-case coverage."""
     ins = [(n, w) for n, (d, w) in ports.items() if d in ("input", "inout")]
     outs = [n for n, (d, _w) in ports.items() if d in ("output", "inout")]
     if not outs:
         fail(ui.get("equiv.err_no_output"))
-    clk = next((n for n, _w in ins if n.lower() in ("clk", "clock")), None)
-    rst = [n for n, _w in ins if n.lower().startswith(("rst", "reset"))]
+
+    sig = analyze_rtl_signals(ports, gold_src)
+    clk = sig["clk"]
+    resets: list[tuple[str, bool]] = sig["resets"]
+    rst_names = {r for r, _ in resets}
+    en_sigs: list[str] = sig["enables"]
+    hs_sigs: list[str] = sig["handshakes"]
+    data_ins = [(n, w) for n, w in ins if n != clk and n not in rst_names and n not in en_sigs and n not in hs_sigs]
+    stim_ins = [(n, w) for n, w in ins if n != clk and n not in rst_names]
 
     L = ["`timescale 1ps/1ps", "module tb;"]
     for n, w in ins:
         L.append(f"  reg [{w-1}:0] {n};")
     for n in outs:
         L.append(f"  wire [{ports[n][1]-1}:0] _o_{n};")
-    conn = ", ".join([f".{n}({n})" for n, _w in ins] +
-                     [f".{n}(_o_{n})" for n in outs])
+    conn = ", ".join(
+        [f".{n}({n})" for n, _w in ins] + [f".{n}(_o_{n})" for n in outs]
+    )
     L.append(f"  {top} dut_i({conn});")
     L.append("  integer k; reg [31:0] rnd;")
+    L.append("  reg [63:0] wide_rnd;")
+
+    def _next_rand_lines(var_name: str, width: int) -> list[str]:
+        out_l = []
+        xorshift = (
+            "      rnd = rnd ^ (rnd << 13); "
+            "rnd = rnd ^ (rnd >> 17); "
+            "rnd = rnd ^ (rnd << 5);"
+        )
+        if width <= 32:
+            out_l.append(xorshift)
+            out_l.append(f"      {var_name} = rnd[{width-1}:0];")
+        else:
+            out_l.append(xorshift)
+            out_l.append("      wide_rnd[31:0] = rnd;")
+            out_l.append(xorshift)
+            out_l.append("      wide_rnd[63:32] = rnd;")
+            chunks = (width + 63) // 64
+            if chunks == 1:
+                out_l.append(f"      {var_name} = wide_rnd[{width-1}:0];")
+            else:
+                parts = ["wide_rnd"] * chunks
+                out_l.append(f"      {var_name} = {{{', '.join(parts)}}};")
+        return out_l
+
     L.append("  initial begin")
     L.append("    $dumpfile(`VCD_PATH);")
     L.append(f"    rnd = 32'h{AUTO_STIM_SEED:08X};")
-    for n, _w in ins:
-        if n != clk:
+    L.append("    wide_rnd = 64'd0;")
+
+    if not clk:
+        # ---- Combinational enhanced stimulus ----
+        for n, _w in ins:
             L.append(f"    {n} = 0;")
-    for n in rst:
-        L.append(f"    {n} = 1;")
-    # 先复位/稳定，再开始记录波形（避免复位期间的 x/毛刺造成误判）
-    L.append("    #20;")
-    for n in rst:
-        L.append(f"    {n} = 0;")
-    L.append("    $dumpvars(1, dut_i);")
-    L.append(f"    for (k = 0; k < {AUTO_STIM_STEPS}; k = k + 1) begin")
-    for n, w in ins:
-        if n == clk or n in rst:
-            continue
-        L.append("      rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;")
-        L.append(f"      {n} = rnd[{w-1}:0];")
-    L.append("      #10;")
-    L.append("    end")
-    L.append("    $finish;")
-    L.append("  end")
-    if clk:
+        L.append("    $dumpvars(1, dut_i);")
+        L.append("    #5;")
+
+        # Phase 1: 12 classic corner sweeps across all inputs
+        for idx in range(12):
+            for n, w in stim_ins:
+                L.append(f"    {n} = {_corner_literal(w, idx)};")
+            L.append("    #10;")
+
+        # Phase 2: Staggered cross-port corners (a == b, opp-sign equal-mag, a == b+1, wraparound)
+        for idx in range(16):
+            for j, (n, w) in enumerate(stim_ins):
+                if j >= 1 and w == stim_ins[0][1] and w >= 4:
+                    p0 = stim_ins[0][0]
+                    if idx % 5 == 0:
+                        L.append(f"    {n} = {p0};")
+                    elif idx % 5 == 1:
+                        L.append(f"    {n} = {{~{p0}[{w-1}], {p0}[{w-2}:0]}};")
+                    elif idx % 5 == 2:
+                        L.append(f"    {n} = {p0} + 1;")
+                    elif idx % 5 == 3:
+                        L.append(f"    {n} = ~{p0} + 1;")
+                    else:
+                        L.append(f"    {n} = {_corner_literal(w, idx + j * 3)};")
+                else:
+                    L.append(f"    {n} = {_corner_literal(w, idx + j * 3)};")
+            L.append("    #10;")
+
+        # Phase 3: Deterministic random sweep with 15% boundary bias
+        L.append(f"    for (k = 0; k < {AUTO_COMB_RAND_STEPS}; k = k + 1) begin")
+        for n, w in stim_ins:
+            L.extend(_next_rand_lines(n, w))
+            if w >= 4:
+                L.append("      if ((k % 17) == 0) " + f"{n} = '0;")
+                L.append("      else if ((k % 17) == 1) " + f"{n} = {{{w}{{1'b1}}}};")
+        L.append("      #10;")
+        L.append("    end")
+        L.append("    $finish;")
+        L.append("  end")
+    else:
+        # ---- Sequential enhanced stimulus ----
+        L.append(f"    {clk} = 0;")
+        for n, _w in stim_ins:
+            L.append(f"    {n} = 0;")
+        # Assert all enables during reset so gated synchronous resets fire reliably
+        for n in en_sigs:
+            L.append(f"    {n} = 1'b1;")
+        # Assert resets with exact detected polarity
+        for rn, active_low in resets:
+            L.append(f"    {rn} = {'1\'b0' if active_low else '1\'b1'};")
+
+        # Let initial reset settle, then enable VCD dump BEFORE releasing reset
+        # (catches missing/extra reset bugs such as wrongly resetting a held register)
+        L.append(f"    @(negedge {clk});")
+        L.append("    $dumpvars(1, dut_i);")
+        L.append(f"    @(negedge {clk});")
+        L.append(f"    @(negedge {clk});")
+        for rn, active_low in resets:
+            L.append(f"    {rn} = {'1\'b1' if active_low else '1\'b0'};")
+
+        # Phase 1: Corner-case burst with enables & handshakes active
+        for n in en_sigs + hs_sigs:
+            L.append(f"    {n} = 1'b1;")
+        for idx in range(8):
+            for j, (n, w) in enumerate(data_ins):
+                L.append(f"    {n} = {_corner_literal(w, idx + j * 2)};")
+            # Keep handshake / direction alternating across bursts
+            for h_idx, hn in enumerate(hs_sigs):
+                if re.search(r"(?i)(rw|pop|sub)", hn):
+                    L.append(f"    {hn} = {'1\'b1' if idx >= 4 else '1\'b0'};")
+                else:
+                    L.append(f"    {hn} = 1'b1;")
+            L.append(f"    repeat (4) @(negedge {clk});")
+
+        # Phase 2: Let multi-cycle iterative datapaths flush completely
+        for hn in hs_sigs:
+            if re.search(r"(?i)(ready)", hn):
+                L.append(f"    {hn} = 1'b1;")
+            elif re.search(r"(?i)(valid|start|go)", hn):
+                L.append(f"    {hn} = 1'b0;")
+        L.append(f"    repeat (14) @(negedge {clk});")
+
+        # Phase 3: Mid-simulation reset pulse (verify sync/async reset recovery)
+        for n in en_sigs:
+            L.append(f"    {n} = 1'b1;")
+        for rn, active_low in resets:
+            L.append(f"    {rn} = {'1\'b0' if active_low else '1\'b1'};")
+        L.append(f"    repeat (2) @(negedge {clk});")
+        for rn, active_low in resets:
+            L.append(f"    {rn} = {'1\'b1' if active_low else '1\'b0'};")
+
+        # Phase 4: Enable-low hold test (inputs toggle while enables deasserted)
+        for n in en_sigs:
+            L.append(f"    {n} = 1'b0;")
+        for idx in range(4):
+            for j, (n, w) in enumerate(data_ins):
+                L.append(f"    {n} = {_corner_literal(w, idx + j + 5)};")
+            L.append(f"    @(negedge {clk});")
+
+        # Phase 5: Multi-cycle random stimulus with high-enable bias (75%)
+        L.append(f"    for (k = 0; k < {AUTO_SEQ_RAND_STEPS}; k = k + 1) begin")
+        for n, w in data_ins:
+            L.extend(_next_rand_lines(n, w))
+            if w >= 4:
+                L.append("      if ((k % 23) == 0) " + f"{n} = '0;")
+                L.append("      else if ((k % 23) == 1) " + f"{n} = {{{w}{{1'b1}}}};")
+        for n in en_sigs:
+            L.append("      rnd = rnd ^ (rnd << 13); rnd = rnd ^ (rnd >> 17); rnd = rnd ^ (rnd << 5);")
+            L.append(f"      {n} = (rnd[1:0] != 2'b00);")
+        for hn in hs_sigs:
+            L.append("      rnd = rnd ^ (rnd << 13); rnd = rnd ^ (rnd >> 17); rnd = rnd ^ (rnd << 5);")
+            if re.search(r"(?i)(ready)", hn):
+                L.append(f"      {hn} = (rnd[1:0] != 2'b00);")
+            elif re.search(r"(?i)(rw)", hn):
+                L.append(f"      {hn} = rnd[0];")
+            else:
+                L.append(f"      {hn} = (rnd[2:0] < 3'd5);")
+        L.append(f"      @(negedge {clk});")
+        L.append("    end")
+
+        # Final drain so any in-flight pipeline/iterative op completes
+        L.append(f"    repeat (12) @(negedge {clk});")
+        L.append("    $finish;")
+        L.append("  end")
         L.append(f"  always #5 {clk} = ~{clk};")
+
     L.append("endmodule")
     return "\n".join(L)
 
 
 # ---------------------------------------------------------------------------
-# 5) LLM 生成激励 testbench
+# LLM 生成激励 testbench（可选回退）
 # ---------------------------------------------------------------------------
 def build_equiv_prompt(template: str, top: str, ports: dict,
                        gold_src: str, opt_src: str) -> str:
@@ -338,9 +749,22 @@ def build_equiv_prompt(template: str, top: str, ports: dict,
     return template
 
 
-# ---------------------------------------------------------------------------
-# main
-# ---------------------------------------------------------------------------
+def _write_report(outdir: str, title: str, top: str, nport: int, out_names: list,
+                  src: str, verdict: str, details: list[str]) -> None:
+    report = [
+        title,
+        "",
+        ui.fill(ui.get("equiv.report_top"), top=top, nport=nport, outs=out_names),
+        ui.fill(ui.get("equiv.report_source"), src=src),
+        ui.fill(ui.get("equiv.report_verdict"), verdict=verdict),
+        "",
+        ui.get("equiv.report_section"),
+    ] + [f"- {d}" for d in details]
+    text = "\n".join(report) + "\n"
+    open(os.path.join(outdir, "equiv.log"), "w", encoding="utf-8").write(text)
+    print(text, end="")
+
+
 def main():
     ap = argparse.ArgumentParser(description=ui.get("equiv.cli.description"))
     ap.add_argument("--gold", required=True, help=ui.get("equiv.cli.gold"))
@@ -353,6 +777,10 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--no-llm", action="store_true", help=ui.get("equiv.cli.no_llm"))
     ap.add_argument("--tb-file", help=ui.get("equiv.cli.tb_file"))
+    ap.add_argument("--circuit-type", default="auto", choices=["auto", "comb", "seq"],
+                    help="电路类型（默认 auto 自动探测）")
+    ap.add_argument("--no-formal", action="store_true", help="跳过 L1 形式化检查，直接执行 L2 仿真")
+    ap.add_argument("--formal-timeout", type=int, default=12, help="L1 形式化检查超时秒数（默认 12）")
     args = ap.parse_args()
     args.outdir = os.path.abspath(args.outdir)
 
@@ -360,10 +788,11 @@ def main():
         fail(ui.get("tools.unset"), key="YOSYS_BIN")
 
     os.makedirs(args.outdir, exist_ok=True)
-    gold_src = open(args.gold, encoding="utf-8").read()
-    opt_src = open(args.opt, encoding="utf-8").read()
+    gold_src = open(args.gold, encoding="utf-8", errors="replace").read()
+    opt_src = open(args.opt, encoding="utf-8", errors="replace").read()
+    ctype = _detect_circuit_type(gold_src) if args.circuit_type == "auto" else args.circuit_type
 
-    # --- (1) 结构一致性 ---
+    # --- L0: 结构一致性 ---
     gp = yosys_ports(args.gold, args.top)
     op = yosys_ports(args.opt, args.top)
     problems = check_ports(gp, op)
@@ -372,11 +801,38 @@ def main():
         for x in problems:
             print("  - " + x, file=sys.stderr)
         open(os.path.join(args.outdir, "equiv.log"), "w", encoding="utf-8").write(
-            ui.get("equiv.struct_check_failed") + "\n" + "\n".join(problems) + "\n")
+            ui.get("equiv.struct_check_failed") + "\n" + "\n".join(problems) + "\n"
+        )
         sys.exit(3)
     log(ui.get("equiv.struct_ok"), n=len(gp))
     out_names = [n for n, (d, _w) in gp.items() if d in ("output", "inout")]
 
+    # --- L1: 形式化快速通道 ---
+    if not args.no_formal:
+        verdict, f_src, f_details = run_formal_equiv(
+            args.gold,
+            args.opt,
+            args.top,
+            ctype,
+            out_names,
+            formal_timeout=args.formal_timeout,
+        )
+        if verdict in ("PASS", "FAIL"):
+            log(f"L1 形式化判定完成: {verdict} ({f_src})")
+            _write_report(
+                args.outdir,
+                "# 等价性验证报告（L1 形式化证明）",
+                args.top,
+                len(gp),
+                out_names,
+                f_src,
+                verdict,
+                f_details,
+            )
+            sys.exit(0 if verdict == "PASS" else 2)
+        log(f"L1 形式化未决 ({f_src}) -> 回退 L2 仿真")
+
+    # --- L2: 仿真比对 ---
     def attempt(tb: str, tag: str):
         tbf = os.path.join(args.outdir, f"tb_{tag}.v")
         open(tbf, "w", encoding="utf-8").write(tb + "\n")
@@ -388,8 +844,7 @@ def main():
             return None, None, f"gold: {lg if not okg else 'ok'}\nopt: {lo if not oko else 'ok'}"
         return parse_vcd(vcd_g), parse_vcd(vcd_o), "ok"
 
-    # --- (2) 激励 testbench 候选：预置文件 > LLM > 内置确定性激励 ---
-    candidates = []            # [(来源标签, tb 文本或 None=内置)]
+    candidates = []
     if args.tb_file:
         candidates.append(("file", load_preset_tb(args.tb_file)))
     elif not args.no_llm:
@@ -407,13 +862,11 @@ def main():
             log(ui.get("equiv.llm_fail"), err=e)
         except Exception as e:  # noqa: BLE001
             log(ui.get("equiv.llm_exc"), err=e)
-    candidates.append(("auto", None))   # 兜底
+    candidates.append(("auto", None))
 
-    # --- (3) 依次尝试，直到某个 testbench 能产出可比较的输出波形 ---
     gv, ov, tb_source, err = None, None, "auto", "无可用 testbench"
     for tag, tb in candidates:
-        tb = tb if tb is not None else gen_auto_tb(gp, args.top)
-        # LLM 的杂散代码块可能不含 tb；预置/内置一般没问题
+        tb = tb if tb is not None else gen_auto_tb(gp, args.top, gold_src=gold_src)
         if "module " not in tb:
             err = ui.fill(ui.get("equiv.no_module"), tag=tag)
             log(ui.get("equiv.try_next"), err=err)
@@ -435,21 +888,18 @@ def main():
         open(os.path.join(args.outdir, "equiv.log"), "w", encoding="utf-8").write(err + "\n")
         sys.exit(3)
 
-    # --- (4) 波形比对 ---
     ok, details = compare_vcd(gv, ov, out_names)
     verdict = "PASS" if ok else "FAIL"
-    report = [
+    _write_report(
+        args.outdir,
         ui.get("equiv.report_title"),
-        f"",
-        ui.fill(ui.get("equiv.report_top"), top=args.top, nport=len(gp), outs=out_names),
-        ui.fill(ui.get("equiv.report_source"), src=tb_source),
-        ui.fill(ui.get("equiv.report_verdict"), verdict=verdict),
-        f"",
-        ui.get("equiv.report_section"),
-    ] + [f"- {d}" for d in details]
-    open(os.path.join(args.outdir, "equiv.log"), "w", encoding="utf-8").write(
-        "\n".join(report) + "\n")
-    print("\n".join(report))
+        args.top,
+        len(gp),
+        out_names,
+        tb_source,
+        verdict,
+        details,
+    )
     sys.exit(0 if ok else 2)
 
 
