@@ -1,0 +1,20 @@
+{
+  "note": "exp/v5a offline probe; real near_best RTL produced by the v5e_skill_off baseline run; no API call and not appended to results.csv",
+  "case5": {
+    "near_area": 64.904,
+    "near_depth": 54,
+    "rescued": true,
+    "seconds": 7.65,
+    "area": 64.638,
+    "depth": 43,
+    "recipe": "xsafe-dc2-bal-rw",
+    "equiv": "PASS",
+    "equiv_source": "formal-equiv_induct"
+  },
+  "hidden_sim_01": {
+    "near_area": 287.014,
+    "near_depth": 74,
+    "rescued": false,
+    "seconds": 11.12
+  }
+}
