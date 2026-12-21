@@ -65,6 +65,7 @@ class OptState(TypedDict, total=False):
     candidate_seq_area: float
     candidate_depth: int
     candidate_summary: str
+    candidate_equiv_evidence: str
     fail_stage: str             # "" | "extract" | "synthesis" | "equiv"
     last_error: str
     equiv_status: str           # "PASS" | "FAIL" | "ERROR" | "SKIP"
@@ -78,6 +79,7 @@ class OptState(TypedDict, total=False):
     best_summary: str
     best_round: int             # 0 means baseline (no better candidate accepted)
     best_equiv: str             # "BASELINE" | "PASS" | "SKIP"
+    best_equiv_evidence: str    # e.g. VERIFIED-SAT / VERIFIED-INDUCT / BOUNDED-k+SIM-AUTO
     accepted: bool
     no_improve_streak: int
 

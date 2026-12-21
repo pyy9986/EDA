@@ -1118,6 +1118,7 @@ def _eval_and_accept(
     best["depth"] = prof["depth"]
     best["summary"] = prof["summary"]
     best["equiv"] = eq["status"]
+    best["equiv_evidence"] = eq.get("evidence", "")
     best["equiv_src"] = eq["tb_source"]
     best["accepted"] = True
     best["win_labels"].append(label)
@@ -1285,6 +1286,7 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
                 "depth": prof["depth"],
                 "summary": prof["summary"],
                 "equiv_status": eq["status"],
+                "equiv_evidence": eq.get("evidence", ""),
                 "equiv_src": eq["tb_source"],
                 "recipe": rname,
                 "reason": reason,

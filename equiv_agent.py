@@ -186,6 +186,49 @@ def _parse_sat_counterexample(output: str, out_names: list[str]) -> list[str]:
     return details
 
 
+def _parse_bmc_counterexample(output: str, out_names: list[str], bound: int) -> list[str]:
+    """Extract the first failing cycle and its input/output assignments from `sat -seq`."""
+    by_time: dict[int, dict[str, tuple[str, str, str]]] = {}
+    row_re = re.compile(r"^\s*(\d+)\s+\\?(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$")
+    for line in output.splitlines():
+        m = row_re.match(line)
+        if not m:
+            continue
+        step, sig, dec_v, hex_v, bin_v = int(m.group(1)), m.group(2), m.group(3), m.group(4), m.group(5)
+        if sig.startswith(("in_", "gold_", "gate_", "cmp_")) or sig == "trigger":
+            by_time.setdefault(step, {})[sig] = (dec_v, hex_v, bin_v)
+    fail_times = [
+        step for step in sorted(by_time)
+        if by_time[step].get("trigger", ("0", "", ""))[0].lower() not in ("0", "0'b0", "00")
+    ]
+    if not fail_times:
+        return [f"L1c BMC (K={bound}) 发现反例，但未能解析 trigger 周期"]
+    step = fail_times[0]
+    rows = by_time[step]
+    details = [f"L1c BMC 反例: 首次失配周期 t={step}（展开 K={bound}，trigger=1）"]
+    input_items = [
+        f"{sig[3:]}=0x{val[1]}" for sig, val in sorted(rows.items()) if sig.startswith("in_")
+    ]
+    if input_items:
+        details.append("反例激励: " + ", ".join(input_items[:12]))
+
+    gold_map = {sig[5:]: val for sig, val in rows.items() if sig.startswith("gold_")}
+    gate_map = {sig[5:]: val for sig, val in rows.items() if sig.startswith("gate_")}
+    mismatches = 0
+    for name in out_names:
+        gv = gold_map.get(name)
+        ov = gate_map.get(name)
+        if gv is not None and ov is not None and gv[0] != ov[0]:
+            mismatches += 1
+            details.append(f"端口 {name} @t={step}: gold=0x{gv[1]} opt=0x{ov[1]}")
+    if mismatches == 0:
+        for name in sorted(set(gold_map) & set(gate_map)):
+            gv, ov = gold_map[name], gate_map[name]
+            if gv[0] != ov[0]:
+                details.append(f"端口 {name} @t={step}: gold=0x{gv[1]} opt=0x{ov[1]}")
+    return details
+
+
 def _run_yosys_script(script: str, timeout: int, yosys_bin: str = YOSYS_BIN) -> tuple[bool, int, str]:
     try:
         p = subprocess.run(
@@ -202,6 +245,78 @@ def _run_yosys_script(script: str, timeout: int, yosys_bin: str = YOSYS_BIN) -> 
         return False, -1, f"TIMEOUT after {timeout}s"
 
 
+def _run_seq_bmc(
+    gold_rtl: str,
+    opt_rtl: str,
+    top: str,
+    out_names: list[str],
+    ports: dict,
+    gold_src: str,
+    timeout: int,
+    yosys_bin: str,
+) -> tuple[str, str, list[str]]:
+    """L1c: bounded sequential SAT after reset assertion.
+
+    The miter deliberately does not use `-ignore_gold_x`: on Yosys 0.71+211 that
+    option can mask a low output in a 2-state `sat -seq` model.  Both machines
+    start from zero state, reset is asserted at step 1 (with gated-reset enables
+    active), then deasserted through step K.  A passing bounded run is only an
+    additional BOUNDED-K signal and never replaces the L2 backstop.
+    """
+    try:
+        sig = analyze_rtl_signals(ports, gold_src)
+    except Exception:
+        return "INCONCLUSIVE", "formal-bmc-unavailable", ["BMC 未运行：时钟/复位静态识别失败"]
+    clock = sig.get("clk")
+    resets = sig.get("resets") or []
+    if not clock or len(resets) != 1:
+        return "INCONCLUSIVE", "formal-bmc-unavailable", [
+            "BMC 未运行：仅支持单时钟且静态识别到唯一复位端口的时序电路"
+        ]
+    input_bits = sum(w for d, w in ports.values() if d in ("input", "inout"))
+    bound = 8 if input_bits <= 16 else 6
+    reset, active_low = resets[0]
+    active_val = 0 if active_low else 1
+    inactive_val = 1 - active_val
+    controls = [
+        n for n in (list(sig.get("enables") or []) + list(sig.get("handshakes") or []))
+        if n not in (clock, reset)
+    ]
+    set_args = [f"-set-at 1 in_{reset} {active_val}"]
+    set_args.extend(f"-set-at 1 in_{name} 1" for name in controls)
+    set_args.extend(f"-set-at {step} in_{reset} {inactive_val}" for step in range(2, bound + 1))
+    gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
+    opt_ys = os.path.abspath(opt_rtl).replace("\\", "/")
+    prep = (
+        "read_verilog -sv {path}; hierarchy -top {top}; proc; flatten; opt; async2sync; "
+        "rename {top} {name};"
+    )
+    script = (
+        prep.format(path=gold_ys, top=top, name="gold") + " design -stash gold_d; design -reset; "
+        + prep.format(path=opt_ys, top=top, name="gate")
+        + " design -copy-from gold_d -as gold gold; "
+        + "miter -equiv -flatten -make_outputs -make_outcmp gold gate miter; "
+        + "hierarchy -top miter; opt_clean; "
+        + f"sat -seq {bound} -set-init-zero -prove trigger 0 "
+        + " ".join(set_args)
+        + " -show-inputs -show-outputs miter"
+    )
+    finished, rc, out = _run_yosys_script(script, timeout=min(4, max(1, timeout)), yosys_bin=yosys_bin)
+    if not finished:
+        return "INCONCLUSIVE", "formal-bmc-timeout", [
+            f"L1c BMC K={bound} 达到硬超时 {min(4, max(1, timeout))}s，未发现反例；回退 L2（不记 BOUNDED）"
+        ]
+    if "SAT proof finished - model found: FAIL!" in out:
+        return "FAIL", f"formal-bmc-{bound}", _parse_bmc_counterexample(out, out_names, bound)
+    if "SAT proof finished - no model found: SUCCESS!" in out:
+        return "INCONCLUSIVE", f"formal-bmc-{bound}-ok", [
+            f"L1c BMC K={bound} 在复位断言→释放约束下未发现反例；证据=BOUNDED-{bound}（非无界证明，继续 L2）"
+        ]
+    return "INCONCLUSIVE", "formal-bmc-unavailable", [
+        f"L1c BMC K={bound} 未能给出结论 (rc={rc})；回退 L2"
+    ]
+
+
 def run_formal_equiv(
     gold_rtl: str,
     opt_rtl: str,
@@ -210,6 +325,8 @@ def run_formal_equiv(
     out_names: list[str],
     formal_timeout: int = 12,
     yosys_bin: str = YOSYS_BIN,
+    ports: dict | None = None,
+    gold_src: str = "",
 ) -> tuple[str, str, list[str]]:
     """Run L1 Yosys formal check.
 
@@ -277,6 +394,26 @@ def run_formal_equiv(
             [f"全部输出端口 {out_names} 已通过 Yosys `equiv_induct` 时序归纳等价证明。"],
         )
     reason = "超时" if not finished else f"未决 (rc={rc})"
+    if ports is None:
+        try:
+            ports = yosys_ports(gold_rtl, top, yosys_bin)
+        except Exception:
+            ports = {}
+    if not gold_src:
+        try:
+            gold_src = open(gold_rtl, encoding="utf-8", errors="replace").read()
+        except Exception:
+            gold_src = ""
+    if ports:
+        bmc_verdict, bmc_src, bmc_details = _run_seq_bmc(
+            gold_rtl, opt_rtl, top, out_names, ports, gold_src, env_timeout, yosys_bin
+        )
+        if bmc_verdict == "FAIL":
+            return bmc_verdict, bmc_src, bmc_details
+        if bmc_src.endswith("-ok") or bmc_src == "formal-bmc-timeout":
+            return "INCONCLUSIVE", bmc_src, [
+                f"时序归纳 {reason}；" + bmc_details[0]
+            ]
     return "INCONCLUSIVE", "formal-induct-fallback", [f"时序形式化 {reason}，自动回退 L2 增强仿真"]
 
 
@@ -750,12 +887,13 @@ def build_equiv_prompt(template: str, top: str, ports: dict,
 
 
 def _write_report(outdir: str, title: str, top: str, nport: int, out_names: list,
-                  src: str, verdict: str, details: list[str]) -> None:
+                  src: str, verdict: str, details: list[str], evidence: str = "") -> None:
     report = [
         title,
         "",
         ui.fill(ui.get("equiv.report_top"), top=top, nport=nport, outs=out_names),
         ui.fill(ui.get("equiv.report_source"), src=src),
+        f"- **验证证据等级**：{evidence}" if evidence else "",
         ui.fill(ui.get("equiv.report_verdict"), verdict=verdict),
         "",
         ui.get("equiv.report_section"),
@@ -816,9 +954,15 @@ def main():
             ctype,
             out_names,
             formal_timeout=args.formal_timeout,
+            ports=gp,
+            gold_src=gold_src,
         )
         if verdict in ("PASS", "FAIL"):
             log(f"L1 形式化判定完成: {verdict} ({f_src})")
+            if verdict == "PASS":
+                evidence = "VERIFIED-INDUCT" if f_src == "formal-equiv_induct" else "VERIFIED-SAT"
+            else:
+                evidence = "COUNTEREXAMPLE-BMC" if "bmc" in f_src else "COUNTEREXAMPLE-SAT"
             _write_report(
                 args.outdir,
                 "# 等价性验证报告（L1 形式化证明）",
@@ -828,9 +972,17 @@ def main():
                 f_src,
                 verdict,
                 f_details,
+                evidence=evidence,
             )
             sys.exit(0 if verdict == "PASS" else 2)
         log(f"L1 形式化未决 ({f_src}) -> 回退 L2 仿真")
+    else:
+        f_src = ""
+
+    bmc_bound = 0
+    m_bmc = re.match(r"formal-bmc-(\d+)-ok$", f_src or "")
+    if m_bmc:
+        bmc_bound = int(m_bmc.group(1))
 
     # --- L2: 仿真比对 ---
     def attempt(tb: str, tag: str):
@@ -890,6 +1042,12 @@ def main():
 
     ok, details = compare_vcd(gv, ov, out_names)
     verdict = "PASS" if ok else "FAIL"
+    tb_grade = "TB" if tb_source in ("file", "llm") else "AUTO"
+    evidence = f"SIM-{tb_grade}" if ok else f"FAIL-SIM-{tb_grade}"
+    if bmc_bound and ok:
+        evidence = f"BOUNDED-{bmc_bound}+SIM-{tb_grade}"
+    elif bmc_bound:
+        evidence = f"BOUNDED-{bmc_bound}+FAIL-SIM-{tb_grade}"
     _write_report(
         args.outdir,
         ui.get("equiv.report_title"),
@@ -899,6 +1057,7 @@ def main():
         tb_source,
         verdict,
         details,
+        evidence=evidence,
     )
     sys.exit(0 if ok else 2)
 

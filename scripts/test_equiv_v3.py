@@ -18,6 +18,9 @@ scripts/test_equiv_v3.py —— v3 分层等价验证专项自检（刻意禁用
      - case8: 去掉 remainer 的符号取反恢复（验证高有效复位 + 多周期握手）
   3. C 组（test/ 下 2 个未知复杂时序盲测模块）：
      - Yosys 可综合 + 自等价 PASS + 注入 Bug FAIL（无预置 TB）
+  4. D 组（v5d L1c BMC 边界时序负样本）：
+     - 两个随机激励几乎不可能命中的罕见序列/复位释放边界 Bug：
+       仅 L2 自动仿真会漏检，启用 L1c BMC 后必须在 4s 内以周期反例拦截。
 """
 
 from __future__ import annotations
@@ -194,8 +197,76 @@ def test_all() -> None:
                 f"self=PASS({r_ok['tb_source']}), bug=FAIL({r_bug['tb_source']})"
             )
 
+        print("\n=== [D 组] v5d L1c BMC 隐蔽时序 Bug 负样本（纯 L2 易漏检） ===")
+        bmc_samples = [
+            (
+                "bmc_rare_sequence",
+                """module bmc_rare_sequence(input clk, input rst, input [15:0] key, output reg hit);
+  reg s0, s1;
+  always @(posedge clk) begin
+    if (rst) begin s0 <= 1'b0; s1 <= 1'b0; hit <= 1'b0; end
+    else begin
+      s0 <= (key == 16'hA53C);
+      s1 <= s0 && (key == 16'h5AC3);
+      hit <= s1 && (key == 16'hC33C);
+    end
+  end
+endmodule
+""",
+                "hit <= s1 && (key == 16'hC33C);",
+                "hit <= s1;",
+                "罕见三拍序列条件被弱化为仅看前两拍，正常激励几乎不会命中 A53C→5AC3→非C33C",
+            ),
+            (
+                "bmc_reset_boundary",
+                """module bmc_reset_boundary(input clk, input rst, input [7:0] data, input [15:0] tag, output reg alarm);
+  reg armed;
+  reg [7:0] captured;
+  always @(posedge clk) begin
+    if (rst) begin armed <= 1'b1; captured <= 8'h00; alarm <= 1'b0; end
+    else begin
+      if (armed) begin captured <= data; armed <= 1'b0; end
+      alarm <= (!armed) && ((data ^ captured) == 8'hFF) && (tag == 16'h5EED);
+    end
+  end
+endmodule
+""",
+                "(data ^ captured) == 8'hFF",
+                "(data ^ captured) == 8'h7F",
+                "复位释放首拍锁存后，误将 8 位全互补边界判成低 7 位互补，且要求罕见 tag=5EED",
+            ),
+        ]
+        for name, gold_src, old_s, new_s, desc in bmc_samples:
+            top = name
+            gold_path = _write(os.path.join(td, "bmc", name, "gold.v"), gold_src)
+            bug_src = gold_src.replace(old_s, new_s, 1)
+            assert bug_src != gold_src, f"Bug injection failed for {name}"
+            bug_path = _write(os.path.join(td, "bmc", name, "bug.v"), bug_src)
+
+            # Pure L2 deterministic auto-TB is intentionally expected to miss both rare corners.
+            r_sim = _run_eq(
+                gold_path, bug_path, top, os.path.join(td, "bmc", name, "sim_only"), "seq", False
+            )
+            assert r_sim["status"] == "PASS", f"[{name}] expected pure simulation to miss the rare bug: {r_sim}"
+            assert r_sim.get("evidence") == "SIM-AUTO", f"[{name}] unexpected simulation evidence: {r_sim}"
+
+            # Full layered run must let L1c BMC produce a concrete cycle counterexample.
+            r_full = _run_eq(
+                gold_path, bug_path, top, os.path.join(td, "bmc", name, "bmc_full"), "seq", True
+            )
+            assert r_full["status"] == "FAIL", f"[{name}] BMC failed to catch the rare bug: {r_full}"
+            assert r_full["tb_source"].startswith("formal-bmc-6"), f"[{name}] expected BMC source, got {r_full['tb_source']}"
+            assert "L1c BMC" in r_full["summary"] and "t=" in r_full["summary"], (
+                f"[{name}] missing cycle counterexample details: {r_full['summary']}"
+            )
+            print(
+                f"  [PASS] {name}: {desc}\n"
+                f"         pure-L2=PASS({r_sim.get('evidence')}) -> full=FAIL({r_full['tb_source']}, {r_full.get('evidence')}); "
+                f"cycle_details={'yes' if 't=' in r_full['summary'] else 'no'}"
+            )
+
     print("\n========================================================")
-    print("全部 v3 分层等价验证自检通过（零误杀、零假 PASS）！")
+    print("全部 v3 分层等价验证自检通过（含 v5d BMC 新负样本；零误杀、零假 PASS）！")
     print("========================================================")
 
 

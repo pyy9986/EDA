@@ -265,6 +265,7 @@ def check_equivalence(
             "summary": "equivalence check skipped",
             "log_path": eq_log,
             "tb_source": "skip",
+            "evidence": "SKIP",
         }
 
     iverilog_bin = tools.get("IVERILOG_BIN", "iverilog")
@@ -315,6 +316,7 @@ def check_equivalence(
             "summary": f"Equivalence verification timed out after {timeout}s",
             "log_path": eq_log,
             "tb_source": effective_mode,
+            "evidence": "ERROR-TIMEOUT",
         }
 
     log_text = ""
@@ -327,6 +329,19 @@ def check_equivalence(
     m_src = re.search(r"激励来源[：:]\s*([^\s]+)", log_text)
     if m_src:
         tb_source = m_src.group(1)
+    m_ev = re.search(r"验证证据(?:等级)?\**\s*[：:]\s*\**\s*([^\s*]+)", log_text)
+    evidence = m_ev.group(1) if m_ev else ""
+    if not evidence:
+        if tb_source in ("formal-equiv_simple", "formal-sat"):
+            evidence = "VERIFIED-SAT"
+        elif tb_source == "formal-equiv_induct":
+            evidence = "VERIFIED-INDUCT"
+        elif tb_source in ("file", "llm"):
+            evidence = "SIM-TB"
+        elif tb_source == "auto":
+            evidence = "SIM-AUTO"
+        else:
+            evidence = "UNKNOWN"
 
     if proc.returncode == 0:
         return {
@@ -335,6 +350,7 @@ def check_equivalence(
             "summary": "PASS",
             "log_path": eq_log,
             "tb_source": tb_source,
+            "evidence": evidence,
         }
 
     status = "FAIL" if proc.returncode == 2 else "ERROR"
@@ -347,6 +363,7 @@ def check_equivalence(
         "summary": concise or proc.stdout[-600:].strip(),
         "log_path": eq_log,
         "tb_source": tb_source,
+        "evidence": evidence,
     }
 
 

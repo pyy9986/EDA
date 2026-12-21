@@ -71,6 +71,7 @@ def build_case_report(state: dict[str, Any]) -> str:
     accepted = bool(state.get("accepted", False))
     best_round = int(state.get("best_round", 0))
     best_equiv = state.get("best_equiv", "BASELINE")
+    best_equiv_evidence = state.get("best_equiv_evidence", "BASELINE")
     elapsed = float(state.get("elapsed_sec", 0.0))
     p_tok = int(state.get("prompt_tokens", 0))
     c_tok = int(state.get("completion_tokens", 0))
@@ -116,6 +117,7 @@ def build_case_report(state: dict[str, Any]) -> str:
         f"| 芯片面积 (µm²) | {base_area:.3f} | {opt_area:.3f} | {area_delta:+.2f}% |",
         f"| 逻辑深度 (`ltp`) | {base_depth} | {opt_depth} | {depth_delta:+.2f}% |",
         f"| 等价性状态 | — | {best_equiv} | {'PASS' if accepted else 'FALLBACK'} |",
+        f"| 验证证据等级 | — | {best_equiv_evidence} | — |",
         f"| LLM 调用次数 | — | {llm_calls} | — |",
         f"| Token 消耗 (in / out / total) | — | {p_tok} / {c_tok} / {t_tok} | — |",
         f"| 端到端耗时 (s) | — | {elapsed:.2f} | — |",

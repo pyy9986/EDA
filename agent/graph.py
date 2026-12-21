@@ -122,6 +122,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
     best_summary = prof["summary"]
     best_round = 0
     best_equiv = "BASELINE"
+    best_equiv_evidence = "BASELINE"
     accepted = False
     history: list[dict[str, Any]] = []
     seen = [_struct_digest(baseline_rtl)]
@@ -147,6 +148,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
             best_summary = loc["summary"]
             best_round = 0
             best_equiv = loc["equiv"]
+            best_equiv_evidence = loc.get("equiv_evidence") or "PASS"
             accepted = True
             seen.append(_struct_digest(best_rtl))
             pct = ((best_area - prof["area"]) / prof["area"] * 100.0) if prof["area"] > 0 else 0.0
@@ -182,6 +184,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "best_summary": best_summary,
         "best_round": best_round,
         "best_equiv": best_equiv,
+        "best_equiv_evidence": best_equiv_evidence,
         "accepted": accepted,
         "no_improve_streak": 0,
         "near_best_rtl": "",
@@ -443,6 +446,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             "equiv_status": eq["status"],
             "equiv_log": eq["log_path"],
             "equiv_src": eq["tb_source"],
+            "equiv_evidence": eq.get("evidence", ""),
             "tokens": btok,
         })
 
@@ -486,6 +490,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         "equiv_status": winner["equiv_status"],
         "equiv_log_path": winner["equiv_log"],
         "equiv_tb_source": winner["equiv_src"],
+        "candidate_equiv_evidence": winner["equiv_evidence"],
         "history": history,
         "prompt_tokens": int(state.get("prompt_tokens", 0)) + add_p,
         "completion_tokens": int(state.get("completion_tokens", 0)) + add_c,
@@ -822,6 +827,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
         "equiv_status": eq["status"],
         "equiv_log_path": eq["log_path"],
         "equiv_tb_source": eq["tb_source"],
+        "candidate_equiv_evidence": eq.get("evidence", ""),
     }
 
 
@@ -848,6 +854,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     best_summary = state["best_summary"]
     best_round = int(state.get("best_round", 0))
     best_equiv = state.get("best_equiv", "BASELINE")
+    best_equiv_evidence = state.get("best_equiv_evidence", "BASELINE")
     accepted = bool(state.get("accepted", False))
     streak = int(state.get("no_improve_streak", 0))
     base_area = float(state["base_area"])
@@ -881,6 +888,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             best_summary = state["candidate_summary"]
             best_round = r_idx
             best_equiv = state.get("equiv_status", "PASS")
+            best_equiv_evidence = state.get("candidate_equiv_evidence") or "PASS"
             accepted = True
             streak = 0
             if near_best_rtl and best_area <= near_best_area:
@@ -945,6 +953,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                             best_summary = rescued["summary"]
                             best_round = r_idx
                             best_equiv = rescued["equiv_status"]
+                            best_equiv_evidence = rescued.get("equiv_evidence") or "PASS"
                             accepted = True
                             streak = 0
                             near_best_updated = False
@@ -1027,6 +1036,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
         "best_summary": best_summary,
         "best_round": best_round,
         "best_equiv": best_equiv,
+        "best_equiv_evidence": best_equiv_evidence,
         "accepted": accepted,
         "no_improve_streak": streak,
         "near_best_rtl": near_best_rtl,
