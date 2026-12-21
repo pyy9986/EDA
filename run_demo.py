@@ -260,6 +260,8 @@ def main() -> None:
             add_help=False,
         )
         ap.add_argument("--baseline", default=os.path.join(SCRIPT_DIR, "case", "case1", "rtl.v"))
+        ap.add_argument("--case", default="", help="公开用例名（如 case1），等价于传 --baseline case/<case>/rtl.v")
+        ap.add_argument("--model", default="", help="覆盖 LLM 模型名（原样传给 llm_agent.py）")
         ap.add_argument("--top", default="")
         ap.add_argument("--outdir", default="")
         ap.add_argument("--no-equiv", action="store_true")
@@ -278,6 +280,8 @@ def main() -> None:
             ui.VERBOSE = True
             os.environ["DEMO_VERBOSE"] = "1"
         baseline = args.baseline
+        if args.case:
+            baseline = os.path.join(SCRIPT_DIR, "case", args.case, "rtl.v")
         top = args.top
         outdir = args.outdir
         equiv_enable = (not args.no_equiv) and (os.environ.get("EQUIV_ENABLE", "1") != "0")
@@ -371,6 +375,8 @@ def main() -> None:
         "--raw", llm_response,
         "--env-file", os.path.join(SCRIPT_DIR, ".env"),
     ]
+    if getattr(args, "model", ""):
+        llm_cmd.extend(["--model", args.model])
     llm_rc = subprocess.run(llm_cmd, env=child_env).returncode
     if llm_rc == llm_agent.NOT_IMPLEMENTED_EXIT:
         log(ui.get("demo.llm_not_implemented"))

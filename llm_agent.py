@@ -317,7 +317,7 @@ def extract_verilog(text: str, top: str) -> str:
 
 
 def run_v4e_pipeline(args) -> None:
-    """运行消融综合得分最高的 v4e_hybrid_compact 优化流水线（延迟导入避免循环依赖）。"""
+    """运行 v5_core 候选优化流水线（保留函数名兼容旧入口；延迟导入避免循环依赖）。"""
     import time
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -360,7 +360,7 @@ def run_v4e_pipeline(args) -> None:
         "env_file": args.env_file,
         "backend": args.backend,
         "model_override": getattr(args, "model", "") or os.environ.get("LLM_MODEL", ""),
-        "exp_tag": "demo_v4e",
+        "exp_tag": "demo_v5_core",
         "strategy": "langgraph_v4",
         "max_rounds": int(args.max_rounds),
         "max_repairs": int(args.max_repairs),
@@ -381,7 +381,7 @@ def run_v4e_pipeline(args) -> None:
     }
 
     log(
-        f"启动主流程优化引擎 v4e_hybrid_compact "
+        f"启动主流程优化引擎 v5_core "
         f"(local_mode={args.local_mode}, max_rounds={args.max_rounds}, max_repairs={args.max_repairs}, "
         f"equiv_tb={equiv_tb_mode}, skills={'on' if exp_db else 'off'}) ..."
     )
@@ -411,7 +411,7 @@ def run_v4e_pipeline(args) -> None:
     oa = float(final_state.get("best_area") or 0.0)
     pct = ((oa - ba) / ba * 100.0) if ba > 0 else 0.0
     log(
-        f"v4e 完成: accepted={final_state.get('accepted')}, "
+        f"v5_core 完成: accepted={final_state.get('accepted')}, "
         f"area {ba:.3f}->{oa:.3f} ({pct:+.2f}%), "
         f"ltp {final_state.get('base_depth')}->{final_state.get('best_depth')}, "
         f"tokens={final_state.get('total_tokens', 0)}"
@@ -432,7 +432,7 @@ def main():
                     help=ui.get("llm.cli.backend"))
     ap.add_argument("--timeout", type=int, default=300, help=ui.get("llm.cli.timeout"))
     ap.add_argument("--legacy-single-shot", action="store_true",
-                    help="回退原始单轮直出 LLM 模式（默认运行 v4e_hybrid_compact）")
+                    help="回退原始单轮直出 LLM 模式（默认运行 v5_core）")
     ap.add_argument("--local-mode", default="full", choices=["none", "src", "rtlil", "abc", "full"],
                     help="0-Token 本地跨层优化模式（默认 full）")
     ap.add_argument("--max-rounds", type=int, default=2, help="最大主优化轮数（默认 2）")
