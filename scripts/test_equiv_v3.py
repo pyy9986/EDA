@@ -21,6 +21,9 @@ scripts/test_equiv_v3.py —— v3 分层等价验证专项自检（刻意禁用
   4. D 组（v5d L1c BMC 边界时序负样本）：
      - 两个随机激励几乎不可能命中的罕见序列/复位释放边界 Bug：
        仅 L2 自动仿真会漏检，启用 L1c BMC 后必须在 4s 内以周期反例拦截。
+  5. E 组（v5_core 评审隐患回归）：
+     - 含显式 `'x` 的合法等价设计：L1c 必须跳过 2 态 BMC 交回 L2，零误杀；
+       BMC 第 1 拍只允许约束被静态确认的唯一高有效复位门控使能。
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from agent import eda  # noqa: E402
+import equiv_agent  # noqa: E402
 
 
 def _write(path: str, content: str) -> str:
@@ -265,8 +269,64 @@ endmodule
                 f"cycle_details={'yes' if 't=' in r_full['summary'] else 'no'}"
             )
 
+        print("\n=== [E 组] v5_core 隐患修复回归（显式 'x 不误杀 + 首拍门控收紧） ===")
+        x_gold_src = """module bmc_x_default(input clk, input rst, input en, input [1:0] d, output reg [3:0] q);
+  always @(posedge clk) begin
+    if (rst) q <= 4'h0;
+    else if (en) begin
+      case (d)
+        2'b00: q <= 4'h0;
+        2'b01: q <= 4'h1;
+        default: q <= 4'hx;
+      endcase
+    end else q <= 4'hx;
+  end
+endmodule
+"""
+        x_opt_src = """module bmc_x_default(input clk, input rst, input en, input [1:0] d, output reg [3:0] q);
+  always @(posedge clk) begin
+    if (rst) q <= 4'h0;
+    else if (en) q <= d[1] ? 4'hx : {3'b000, d[0]};
+    else q <= 4'hx;
+  end
+endmodule
+"""
+        x_gold = _write(os.path.join(td, "x_dontcare", "gold.v"), x_gold_src)
+        x_opt = _write(os.path.join(td, "x_dontcare", "opt.v"), x_opt_src)
+        x_ports = equiv_agent.yosys_ports(x_gold, "bmc_x_default")
+        v_x, src_x, details_x = equiv_agent._run_seq_bmc(
+            x_gold, x_opt, "bmc_x_default", ["q"], x_ports, x_gold_src, 10, equiv_agent.YOSYS_BIN
+        )
+        assert v_x == "INCONCLUSIVE" and src_x == "formal-bmc-skip-explicit-x", (v_x, src_x, details_x)
+        r_x_l2 = _run_eq(x_gold, x_opt, "bmc_x_default", os.path.join(td, "x_dontcare", "l2"), "seq", False)
+        r_x_full = _run_eq(x_gold, x_opt, "bmc_x_default", os.path.join(td, "x_dontcare", "full"), "seq", True)
+        assert r_x_l2["status"] == "PASS" and r_x_full["status"] == "PASS", (r_x_l2, r_x_full)
+        print(
+            "  [PASS] explicit-'x equivalent default: BMC skipped -> PASS "
+            f"(l2={r_x_l2['evidence']}, full={r_x_full['evidence']})"
+        )
+
+        gated_src = open(os.path.join(ROOT_DIR, "case", "case6", "rtl.v"), encoding="utf-8").read()
+        gated_ports = equiv_agent.yosys_ports(os.path.join(ROOT_DIR, "case", "case6", "rtl.v"), "LIFObuffer")
+        gated_sig = equiv_agent.analyze_rtl_signals(gated_ports, gated_src)
+        assert equiv_agent._reset_enable_gate(gated_src, "Rst", gated_sig["enables"]) == "EN"
+        low_active_src = """module bmc_low_enable(input clk, input rst_n, input en_n, input a, output reg y);
+  always @(posedge clk) if (!rst_n) y <= 1'b0; else if (!en_n) y <= a;
+endmodule
+"""
+        assert equiv_agent._reset_enable_gate(low_active_src, "rst_n", ["en_n"]) == ""
+        ungated_src = """module bmc_ungated(input clk, input rst, input push, input pop, input a, output reg y);
+  always @(posedge clk) begin
+    if (rst) y <= 1'b0;
+    else if (push) y <= a;
+  end
+endmodule
+"""
+        assert equiv_agent._reset_enable_gate(ungated_src, "rst", ["push", "pop"]) == ""
+        print("  [PASS] reset-gate constraint: single confirmed high-active gate only (low-active/ungated -> reset only)")
+
     print("\n========================================================")
-    print("全部 v3 分层等价验证自检通过（含 v5d BMC 新负样本；零误杀、零假 PASS）！")
+    print("全部 v3 分层等价验证自检通过（含 BMC 新负样本与 v5_core 隐患修复；零误杀、零假 PASS）！")
     print("========================================================")
 
 

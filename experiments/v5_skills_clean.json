@@ -1,0 +1,102 @@
+{
+  "schema_version": 2,
+  "read_only": true,
+  "skills": [
+    {
+      "circuit_type": "comb",
+      "tags": ["A"],
+      "confidence": "high",
+      "pattern": "常量绑定的选择器树或位路由",
+      "strategy": "常量输入退化为单门，保持原有平衡层级",
+      "wins": 3,
+      "trials": 4
+    },
+    {
+      "circuit_type": "comb",
+      "tags": ["C"],
+      "confidence": "high",
+      "pattern": "互斥分支重复宽位加减与大小比较",
+      "strategy": "合并为受控加减器，扩展位宽判借位与符号",
+      "wins": 2,
+      "trials": 3
+    },
+    {
+      "circuit_type": "comb",
+      "tags": ["D"],
+      "confidence": "medium",
+      "pattern": "级联比较减法或多操作数宽位加法",
+      "strategy": "试减法扩一位，进位融合并平衡前缀树",
+      "wins": 2,
+      "trials": 3
+    },
+    {
+      "circuit_type": "seq",
+      "tags": ["B"],
+      "confidence": "medium",
+      "pattern": "计数或使能驱动的累加与加载切换",
+      "strategy": "操作数门控替代宽位加载选择器，保持拍数",
+      "wins": 1,
+      "trials": 3
+    },
+    {
+      "circuit_type": "seq",
+      "tags": ["E"],
+      "confidence": "high",
+      "pattern": "阻塞赋值、存储阵列与多周期状态反馈",
+      "strategy": "先展开旧值到次态，再单次译码指针与状态标志",
+      "wins": 2,
+      "trials": 3
+    },
+    {
+      "circuit_type": "seq",
+      "tags": ["E", "B"],
+      "confidence": "medium",
+      "pattern": "宽寄存器仅使用单个符号位或标志位",
+      "strategy": "只保留实际被读取位，保持未复位寄存器语义",
+      "wins": 1,
+      "trials": 2
+    }
+  ],
+  "anti_patterns": [
+    {
+      "circuit_type": "seq",
+      "tags": ["E"],
+      "confidence": "high",
+      "lesson": "禁止改变未复位寄存器的复位保持语义",
+      "hits": 2,
+      "trials": 3
+    },
+    {
+      "circuit_type": "comb",
+      "tags": ["C", "D"],
+      "confidence": "high",
+      "lesson": "禁止把 W 位减法最高位当作 W+1 位借位位",
+      "hits": 2,
+      "trials": 3
+    },
+    {
+      "circuit_type": "comb",
+      "tags": ["A"],
+      "confidence": "medium",
+      "lesson": "禁止没有进位简化就直接展平平衡选择树",
+      "hits": 1,
+      "trials": 2
+    },
+    {
+      "circuit_type": "seq",
+      "tags": ["B", "E"],
+      "confidence": "medium",
+      "lesson": "禁止忽略握手与使能节拍直接合并运算周期",
+      "hits": 1,
+      "trials": 2
+    },
+    {
+      "circuit_type": "comb",
+      "tags": ["A", "B", "C", "D"],
+      "confidence": "medium",
+      "lesson": "禁止只增注释或改信号名冒充实质优化",
+      "hits": 1,
+      "trials": 2
+    }
+  ]
+}

@@ -34,7 +34,13 @@ def _compact_refine_state(state: OptState) -> tuple[dict[str, Any], str, bool]:
     baseline_rtl = state.get("baseline_rtl") or ""
     if _is_bloated_netlist(best_rtl, baseline_rtl):
         prompt_state = dict(state)
-        prompt_state["best_rtl"] = baseline_rtl
+        preferred = state.get("compact_best_rtl") or ""
+        compact_src = (
+            preferred
+            if preferred and not _is_bloated_netlist(preferred, baseline_rtl)
+            else baseline_rtl
+        )
+        prompt_state["best_rtl"] = compact_src
         prompt_state["best_summary"] = state.get("base_summary", "")
         hist = list(state.get("history", []))
         hist.append({
@@ -51,7 +57,7 @@ def _compact_refine_state(state: OptState) -> tuple[dict[str, Any], str, bool]:
             ),
         })
         prompt_state["history"] = hist
-        return prompt_state, baseline_rtl, True
+        return prompt_state, compact_src, True
     return dict(state), (best_rtl or baseline_rtl), False
 
 
@@ -187,6 +193,8 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "best_equiv_evidence": best_equiv_evidence,
         "accepted": accepted,
         "no_improve_streak": 0,
+        "stall_score": 0.0,
+        "compact_best_rtl": "",
         "near_best_rtl": "",
         "near_best_area": 0.0,
         "near_best_depth": 0,
@@ -228,12 +236,25 @@ def _should_trigger_portfolio(state: OptState) -> bool:
     if state.get("mock_mode") == "portfolio" and mode == "init":
         return True
     base_area = float(state.get("base_area", 0.0))
-    base_lines = len(state.get("baseline_rtl", "").splitlines())
-    if mode == "init" and (
-        base_area >= 200.0 or (state.get("circuit_type") == "seq" and base_lines >= 80)
-    ):
+    best_area = float(state.get("best_area", base_area))
+    local_gain = (base_area - best_area) / base_area if base_area > 0 else 0.0
+    tags = set(state.get("archetype_tags") or [])
+    light_arith = (
+        state.get("circuit_type") == "comb"
+        and bool(tags & {"C", "D"})
+        and local_gain < 0.02
+    )
+    # ARES-style escalation: a cheap local pass, then at most one bounded
+    # two-branch portfolio only for low-gain wide combinational arithmetic.
+    if light_arith and mode == "init":
         return True
-    if mode == "refine" and not state.get("accepted") and not state.get("near_best_rtl"):
+    if (
+        light_arith
+        and mode == "refine"
+        and not state.get("accepted")
+        and not state.get("near_best_rtl")
+        and float(state.get("stall_score", 0.0)) >= 2.0
+    ):
         return True
     return False
 
@@ -255,6 +276,15 @@ def _portfolio_rank(item: dict[str, Any], base_depth: int) -> tuple[int, float, 
     return (5, 1e9, 10**6)
 
 
+def _ppa_fingerprint(prof: dict[str, Any]) -> tuple[Any, ...]:
+    cells = prof.get("all_cells", prof.get("top_cells", [])) or []
+    return (
+        round(float(prof["area"]), 3),
+        int(prof["depth"]),
+        tuple((str(n), int(c), round(float(a), 3)) for n, c, a in cells),
+    )
+
+
 def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, Any]:
     """Run 2 orthogonal portfolio branches locally and pass the winner forward."""
     case_name = state.get("case_name", state.get("top", ""))
@@ -273,6 +303,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     add_c = 0
     add_t = 0
     add_calls = 0
+    seen_fingerprints: set[tuple[Any, ...]] = set()
     model_used = state.get("model_name") or cfg.get("model") or "-"
 
     for label, focus, mode_tag in branches:
@@ -374,12 +405,41 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         with open(cand_path, "w", encoding="utf-8") as fh:
             fh.write(code.rstrip() + "\n")
 
+        syn_ok, syn_err = eda.quick_syntax_check(cand_path)
+        if not syn_ok:
+            results.append({
+                "label": label,
+                "focus": focus,
+                "mode_tag": mode_tag,
+                "prompt": prompt,
+                "raw": raw_text,
+                "extract_ok": True,
+                "synth_ok": False,
+                "verified_ok": False,
+                "fail_stage": "synthesis",
+                "status": "SYNTH_FAIL",
+                "error": syn_err,
+                "code": code,
+                "cand_path": cand_path,
+                "area": None,
+                "seq_area": 0.0,
+                "depth": None,
+                "summary": "",
+                "equiv_status": "ERROR",
+                "equiv_log": "",
+                "equiv_src": "",
+                "equiv_evidence": "",
+                "tokens": btok,
+            })
+            continue
+
+        # Short PPA pre-screen before any expensive equivalence run.
         prof = eda.synthesize_and_profile(
             cand_path,
             state["top"],
             state["work_dir"],
             tag=btag,
-            timeout=int(state.get("eda_timeout", 120)),
+            timeout=min(2, int(state.get("eda_timeout", 120))),
         )
         if not prof["ok"]:
             results.append({
@@ -403,6 +463,77 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
                 "equiv_status": "ERROR",
                 "equiv_log": "",
                 "equiv_src": "",
+                "equiv_evidence": "",
+                "tokens": btok,
+            })
+            continue
+
+        fingerprint = _ppa_fingerprint(prof)
+        if fingerprint in seen_fingerprints:
+            _log(f"[{case_name}] Portfolio branch {label} DUP_SKIP (same synthesized PPA fingerprint)")
+            results.append({
+                "label": label,
+                "focus": focus,
+                "mode_tag": mode_tag,
+                "prompt": prompt,
+                "raw": raw_text,
+                "extract_ok": True,
+                "synth_ok": True,
+                "verified_ok": False,
+                "fail_stage": "prescreen",
+                "status": "DUP_SKIP",
+                "error": "综合后 (area, depth, top_cells) 指纹相同，跳过重复验证",
+                "code": code,
+                "cand_path": cand_path,
+                "area": prof["area"],
+                "seq_area": prof["seq_area"],
+                "depth": prof["depth"],
+                "summary": prof["summary"],
+                "equiv_status": "SKIP",
+                "equiv_log": "",
+                "equiv_src": "",
+                "equiv_evidence": "",
+                "tokens": btok,
+            })
+            continue
+        seen_fingerprints.add(fingerprint)
+
+        is_better, b_reason = eda.is_better_candidate(
+            prof["area"], prof["depth"], float(state.get("best_area", base_area)),
+            int(state.get("best_depth", base_depth)), base_depth,
+        )
+        is_near, near_reason = eda.is_near_best_candidate(
+            prof["area"], prof["depth"], float(state.get("best_area", base_area)), base_depth,
+            float(state.get("near_best_area")) if state.get("near_best_rtl") else None,
+            int(state.get("near_best_depth")) if state.get("near_best_rtl") else None,
+        )
+        if not is_better and not is_near:
+            _log(
+                f"[{case_name}] Portfolio branch {label} PRESCREEN_SKIP: "
+                f"area={prof['area']:.3f}, ltp={prof['depth']} ({b_reason})"
+            )
+            results.append({
+                "label": label,
+                "focus": focus,
+                "mode_tag": mode_tag,
+                "prompt": prompt,
+                "raw": raw_text,
+                "extract_ok": True,
+                "synth_ok": True,
+                "verified_ok": False,
+                "fail_stage": "prescreen",
+                "status": "PRESCREEN_SKIP",
+                "error": b_reason if not is_better else near_reason,
+                "code": code,
+                "cand_path": cand_path,
+                "area": prof["area"],
+                "seq_area": prof["seq_area"],
+                "depth": prof["depth"],
+                "summary": prof["summary"],
+                "equiv_status": "SKIP",
+                "equiv_log": "",
+                "equiv_src": "",
+                "equiv_evidence": "",
                 "tokens": btok,
             })
             continue
@@ -490,7 +621,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         "equiv_status": winner["equiv_status"],
         "equiv_log_path": winner["equiv_log"],
         "equiv_tb_source": winner["equiv_src"],
-        "candidate_equiv_evidence": winner["equiv_evidence"],
+        "candidate_equiv_evidence": winner.get("equiv_evidence", ""),
         "history": history,
         "prompt_tokens": int(state.get("prompt_tokens", 0)) + add_p,
         "completion_tokens": int(state.get("completion_tokens", 0)) + add_c,
@@ -857,6 +988,8 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     best_equiv_evidence = state.get("best_equiv_evidence", "BASELINE")
     accepted = bool(state.get("accepted", False))
     streak = int(state.get("no_improve_streak", 0))
+    stall_score = float(state.get("stall_score", 0.0))
+    compact_best_rtl = state.get("compact_best_rtl", "")
     base_area = float(state["base_area"])
     base_depth = int(state["base_depth"])
 
@@ -868,6 +1001,9 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     depth_fix_attempts = int(state.get("depth_fix_attempts", 0))
     near_best_updated = False
     strategy = state.get("strategy", "langgraph_v2")
+    made_new_best = False
+    legal_no_gain = False
+    rescued_success = False
 
     if state.get("candidate_ok"):
         prev_tok = sum(int(h.get("tokens", 0)) for h in history)
@@ -882,6 +1018,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             base_depth=base_depth,
         )
         if better:
+            prev_best_area = best_area
             best_rtl = state["candidate_rtl"]
             best_area = cand_area
             best_depth = cand_depth
@@ -891,19 +1028,56 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             best_equiv_evidence = state.get("candidate_equiv_evidence") or "PASS"
             accepted = True
             streak = 0
+            made_new_best = True
+            compact_best_rtl = ""
+            gain_on_prev = (
+                max(0.0, (prev_best_area - best_area) / prev_best_area)
+                if prev_best_area > 0 else 0.0
+            )
+            note = f"NEW BEST ({reason})"
+            _log(
+                f"[{case_name}] Round {r_idx} NEW BEST: "
+                f"area={best_area:.3f} (base {base_area:.3f}), ltp={best_depth}"
+            )
+            if strategy == "langgraph_v4" and not _is_bloated_netlist(
+                state["candidate_rtl"], state.get("baseline_rtl", "")
+            ):
+                polish_state = dict(state)
+                polish_state["candidate_area"] = cand_area
+                polish_state["candidate_depth"] = cand_depth
+                polished = local_opt.polish_best_with_xsafe_abc(
+                    state["candidate_rtl"], polish_state
+                )
+                if polished:
+                    best_rtl = polished["rtl"]
+                    best_area = float(polished["area"])
+                    best_depth = int(polished["depth"])
+                    best_summary = polished["summary"]
+                    best_equiv = polished["equiv_status"]
+                    best_equiv_evidence = polished.get("equiv_evidence") or "PASS"
+                    compact_best_rtl = state["candidate_rtl"]
+                    cand_area = best_area
+                    cand_depth = best_depth
+                    note += (
+                        f" + Post-LLM xsafe-ABC polish ({polished['recipe']}): "
+                        f"area={best_area:.3f}, ltp={best_depth}"
+                    )
+                    _log(
+                        f"[{case_name}] Round {r_idx} POST-LLM POLISH WIN "
+                        f"({polished['recipe']}): area={best_area:.3f}, ltp={best_depth}"
+                    )
+            if gain_on_prev >= 0.02:
+                stall_score = 0.0
+            else:
+                stall_score *= max(0.0, 1.0 - gain_on_prev / 0.03)
             if near_best_rtl and best_area <= near_best_area:
                 near_best_rtl = ""
                 near_best_area = 0.0
                 near_best_depth = 0
                 near_best_summary = ""
                 near_best_round = 0
-            note = f"NEW BEST ({reason})"
-            _log(
-                f"[{case_name}] Round {r_idx} NEW BEST: "
-                f"area={best_area:.3f} (base {base_area:.3f}), ltp={best_depth}"
-            )
             db_p = state.get("experience_db", "")
-            if db_p:
+            if db_p and prompts.should_use_experience(state):
                 da = ((best_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
                 dd = ((best_depth - base_depth) / base_depth * 100.0) if base_depth > 0 else 0.0
                 lesson = _extract_plan_lesson(state.get("last_raw_response", ""))
@@ -918,6 +1092,8 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                     )
         else:
             streak += 1
+            legal_no_gain = True
+            stall_score += 1.0
             pct = ((cand_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
             if strategy != "langgraph_v1" and cand_depth > base_depth:
                 is_near, near_reason = eda.is_near_best_candidate(
@@ -956,6 +1132,8 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                             best_equiv_evidence = rescued.get("equiv_evidence") or "PASS"
                             accepted = True
                             streak = 0
+                            rescued_success = True
+                            compact_best_rtl = ""
                             near_best_updated = False
                             near_best_rtl = ""
                             note = (
@@ -967,7 +1145,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                                 f"area={best_area:.3f}, ltp={best_depth}<={base_depth}"
                             )
                             db_p = state.get("experience_db", "")
-                            if db_p:
+                            if db_p and prompts.should_use_experience(state):
                                 da = ((best_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
                                 dd = ((best_depth - base_depth) / base_depth * 100.0) if base_depth > 0 else 0.0
                                 experience.record_skill(
@@ -1000,10 +1178,16 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             "tokens": call_tok,
             "note": note,
         })
+        if rescued_success:
+            stall_score = 0.0
+            made_new_best = True
+            legal_no_gain = False
     else:
         streak += 1
+        last_status = str(history[-1].get("status", "")) if history else ""
+        stall_score += 1.0 if last_status in ("PRESCREEN_SKIP", "DUP_SKIP") else 2.0
         db_p = state.get("experience_db", "")
-        if db_p and state.get("fail_stage") == "equiv":
+        if db_p and state.get("fail_stage") == "equiv" and prompts.should_use_experience(state):
             experience.record_anti_pattern(
                 db_p,
                 state.get("circuit_type", "comb"),
@@ -1015,6 +1199,42 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     patience = int(state.get("patience", 2))
     max_tokens = int(state.get("max_total_tokens", 30000))
     total_tokens = int(state.get("total_tokens", 0))
+    last_status = str(history[-1].get("status", "")) if history else ""
+
+    r1_stop_reason = ""
+    base_area_gain = (base_area - best_area) / base_area if base_area > 0 else 0.0
+    base_depth_gain = (base_depth - best_depth) / base_depth if base_depth > 0 else 0.0
+    local_significant = (
+        best_round == 0
+        and accepted
+        and (base_area_gain >= 0.015 or base_depth_gain >= 0.10)
+    )
+    r1_benign = (
+        not made_new_best
+        and (
+            legal_no_gain
+            or (not state.get("candidate_ok") and last_status in ("PRESCREEN_SKIP", "DUP_SKIP"))
+        )
+    )
+    if r_idx == 1 and not near_best_updated and not near_best_rtl and r1_benign:
+        if local_significant:
+            r1_stop_reason = "r1_early_stop_local_significant"
+        else:
+            tags = set(state.get("archetype_tags") or [])
+            small_comb_near_optimal = (
+                state.get("circuit_type") == "comb"
+                and base_area < 120.0
+                and not (tags & {"A", "C", "D"})
+                and best_round == 0
+                and not accepted
+            )
+            if small_comb_near_optimal:
+                r1_stop_reason = "r1_early_stop_small_comb"
+    if r1_stop_reason:
+        _log(
+            f"[{case_name}] R1 early stop ({r1_stop_reason}); "
+            f"local_area_gain={base_area_gain * 100:.2f}%, stall={stall_score:.2f}"
+        )
 
     # Avoid early-stopping immediately after discovering a promising near-best candidate
     can_depth_fix = near_best_updated and depth_fix_attempts < 2
@@ -1024,6 +1244,8 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     stop_reason = ""
     if total_tokens >= max_tokens:
         stop_reason = f"token_budget_reached ({total_tokens}>={max_tokens})"
+    elif r1_stop_reason:
+        stop_reason = r1_stop_reason
     elif r_idx >= max_rounds:
         stop_reason = f"max_rounds_reached ({max_rounds})"
     elif streak >= patience:
@@ -1039,6 +1261,8 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
         "best_equiv_evidence": best_equiv_evidence,
         "accepted": accepted,
         "no_improve_streak": streak,
+        "stall_score": stall_score,
+        "compact_best_rtl": compact_best_rtl,
         "near_best_rtl": near_best_rtl,
         "near_best_area": near_best_area,
         "near_best_depth": near_best_depth,

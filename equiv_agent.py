@@ -245,6 +245,124 @@ def _run_yosys_script(script: str, timeout: int, yosys_bin: str = YOSYS_BIN) -> 
         return False, -1, f"TIMEOUT after {timeout}s"
 
 
+def _has_explicit_unknown_constant(rtl_src: str) -> bool:
+    """Detect explicit x/z/? literals or a default-x branch before 2-state BMC."""
+    clean = _strip_comments(rtl_src or "")
+    pattern = re.compile(
+        r"(?:\d+\s*)?'[bdhBDH][0-9a-fA-F_xXzZ?]*[xXzZ?][0-9a-fA-F_xXzZ?]*(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_])'[xXzZ?](?![A-Za-z0-9_])"
+        r"|\bdefault\s*:\s*[^;\n]*\b[xXzZ?]\b"
+    )
+    return bool(pattern.search(clean))
+
+
+def _clocked_always_blocks(clean: str) -> list[str]:
+    """Return balanced bodies of clocked always blocks for conservative gate analysis."""
+    blocks: list[str] = []
+    header_re = re.compile(r"\balways(?:_ff)?\s*@\s*\([^)]*(?:posedge|negedge)[^)]*\)", re.I)
+    token_re = re.compile(r"\b(begin|end)\b")
+    for match in header_re.finditer(clean):
+        pos = match.end()
+        while pos < len(clean) and clean[pos].isspace():
+            pos += 1
+        if clean[pos:pos + 5] == "begin":
+            depth = 0
+            end_pos = len(clean)
+            for tok in token_re.finditer(clean, pos):
+                depth += 1 if tok.group(1) == "begin" else -1
+                if depth == 0:
+                    end_pos = tok.end()
+                    break
+            blocks.append(clean[pos:end_pos])
+        else:
+            semi = clean.find(";", pos)
+            if semi != -1:
+                blocks.append(clean[pos:semi + 1])
+    return blocks
+
+
+def _statement_range(block: str, pos: int) -> tuple[int, int] | None:
+    while pos < len(block) and block[pos].isspace():
+        pos += 1
+    if block[pos:pos + 5] != "begin":
+        return None
+    depth = 0
+    for tok in re.finditer(r"\b(begin|end)\b", block[pos:]):
+        depth += 1 if tok.group(1) == "begin" else -1
+        if depth == 0:
+            return pos, pos + tok.end()
+    return None
+
+
+def _if_branches(block: str) -> list[tuple[str, int, tuple[int, int] | None, tuple[int, int] | None]]:
+    rows: list[tuple[str, int, tuple[int, int] | None, tuple[int, int] | None]] = []
+    for header in re.finditer(r"\bif\s*\(([^()]*)\)", block, re.I):
+        true_span = _statement_range(block, header.end())
+        if true_span is None:
+            continue
+        after = true_span[1]
+        while after < len(block) and block[after].isspace():
+            after += 1
+        else_span = None
+        if block[after:after + 4] == "else":
+            else_span = _statement_range(block, after + 4)
+        rows.append((header.group(1).strip(), header.end(), true_span, else_span))
+    return rows
+
+
+def _reset_enable_gate(gold_src: str, reset: str, enables: list[str]) -> str:
+    """Return the sole confirmed active-high enable gating a reset branch, else ''.
+
+    Conservative by design: if a reset branch is ungated/ambiguous or multiple
+    enables could control it, no enable is forced at BMC step 1.
+    """
+    candidates = [
+        en for en in (enables or [])
+        if en and en != reset and not re.search(r"(?i)(?:_n|_b|_l)$", en)
+    ]
+    if not candidates:
+        return ""
+    clean = _strip_comments(gold_src or "")
+    confirmed: set[str] = set()
+    saw_reset_branch = False
+    reset_word = re.compile(rf"\b{re.escape(reset)}\b")
+    for block in _clocked_always_blocks(clean):
+        branches = _if_branches(block)
+        for cond, _header_end, _true_span, _else_span in branches:
+            if not reset_word.search(cond):
+                continue
+            # Header positions are not retained for branch rows; locate each reset
+            # if directly to compare it with enclosing enable branches.
+            for header in re.finditer(r"\bif\s*\(([^()]*)\)", block, re.I):
+                if not reset_word.search(header.group(1)):
+                    continue
+                reset_pos = header.end()
+                saw_reset_branch = True
+                gates: set[str] = set()
+                for en in candidates:
+                    quoted = re.escape(en)
+                    for e_cond, _eh, e_true, e_else in branches:
+                        compact = re.sub(r"\s+", " ", e_cond).strip()
+                        positive = bool(re.fullmatch(
+                            rf"{quoted}|{quoted} == (?:1'b1|1|'d1)", compact, re.I
+                        ))
+                        disabled = bool(re.fullmatch(
+                            rf"!\s*{quoted}|~\s*{quoted}|{quoted} == (?:1'b0|0|'d0)",
+                            compact, re.I,
+                        ))
+                        if positive and e_true and e_true[0] <= reset_pos <= e_true[1]:
+                            gates.add(en)
+                        if disabled and e_else and e_else[0] <= reset_pos <= e_else[1]:
+                            gates.add(en)
+                if len(gates) == 1:
+                    confirmed.update(gates)
+                else:
+                    return ""
+    if not saw_reset_branch or len(confirmed) != 1:
+        return ""
+    return next(iter(confirmed))
+
+
 def _run_seq_bmc(
     gold_rtl: str,
     opt_rtl: str,
@@ -258,11 +376,15 @@ def _run_seq_bmc(
     """L1c: bounded sequential SAT after reset assertion.
 
     The miter deliberately does not use `-ignore_gold_x`: on Yosys 0.71+211 that
-    option can mask a low output in a 2-state `sat -seq` model.  Both machines
-    start from zero state, reset is asserted at step 1 (with gated-reset enables
-    active), then deasserted through step K.  A passing bounded run is only an
-    additional BOUNDED-K signal and never replaces the L2 backstop.
+    option can mask a low output in a 2-state `sat -seq` model. Explicit x/z
+    don't-care designs therefore skip BMC and rely on the L2 backstop. Both
+    machines start from zero state; step 1 constrains only reset plus a single
+    statically confirmed active-high reset-enable gate (if one exists).
     """
+    if _has_explicit_unknown_constant(gold_src):
+        return "INCONCLUSIVE", "formal-bmc-skip-explicit-x", [
+            "L1c BMC 跳过：gold RTL 含显式 x/z/? 未知态常量或 default-x，避免 2 态 SAT 误杀；回退 L2"
+        ]
     try:
         sig = analyze_rtl_signals(ports, gold_src)
     except Exception:
@@ -278,12 +400,10 @@ def _run_seq_bmc(
     reset, active_low = resets[0]
     active_val = 0 if active_low else 1
     inactive_val = 1 - active_val
-    controls = [
-        n for n in (list(sig.get("enables") or []) + list(sig.get("handshakes") or []))
-        if n not in (clock, reset)
-    ]
+    reset_gate = _reset_enable_gate(gold_src, reset, list(sig.get("enables") or []))
     set_args = [f"-set-at 1 in_{reset} {active_val}"]
-    set_args.extend(f"-set-at 1 in_{name} 1" for name in controls)
+    if reset_gate:
+        set_args.append(f"-set-at 1 in_{reset_gate} 1")
     set_args.extend(f"-set-at {step} in_{reset} {inactive_val}" for step in range(2, bound + 1))
     gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
     opt_ys = os.path.abspath(opt_rtl).replace("\\", "/")

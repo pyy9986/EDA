@@ -345,7 +345,7 @@ def run_v4e_pipeline(args) -> None:
     elif args.experience_db is not None:
         exp_db = args.experience_db
     else:
-        default_db = os.path.join(script_dir, "experiments", "v4_skills.json")
+        default_db = os.path.join(script_dir, "experiments", "v5_skills_clean.json")
         exp_db = default_db if os.path.isfile(default_db) else ""
 
     case_name = os.path.basename(os.path.dirname(baseline_path)) or args.top or "design"
@@ -359,7 +359,7 @@ def run_v4e_pipeline(args) -> None:
         "equiv_tb_mode": equiv_tb_mode,
         "env_file": args.env_file,
         "backend": args.backend,
-        "model_override": "",
+        "model_override": getattr(args, "model", "") or os.environ.get("LLM_MODEL", ""),
         "exp_tag": "demo_v4e",
         "strategy": "langgraph_v4",
         "max_rounds": int(args.max_rounds),
@@ -370,11 +370,12 @@ def run_v4e_pipeline(args) -> None:
         "llm_timeout": int(args.timeout),
         "eda_timeout": 120,
         "mock_mode": args.mock,
-        "enable_portfolio": False,
+        "enable_portfolio": True,
         "enable_formal": True,
         "formal_timeout": 12,
         "local_mode": args.local_mode,
         "experience_db": exp_db,
+        "skill_mode": "always",
         "record_csv": False,
         "start_time": time.time(),
     }
@@ -426,6 +427,7 @@ def main():
     ap.add_argument("--raw", help=ui.get("llm.cli.raw"))
     ap.add_argument("--top", default="", help=ui.get("llm.cli.top"))
     ap.add_argument("--env-file", default=".env", help=ui.get("llm.cli.env_file"))
+    ap.add_argument("--model", default="", help="覆盖 LLM 模型名（留空读环境变量或 .env）")
     ap.add_argument("--backend", default="", choices=["", BACKEND_CLAUDE, BACKEND_CUSTOM],
                     help=ui.get("llm.cli.backend"))
     ap.add_argument("--timeout", type=int, default=300, help=ui.get("llm.cli.timeout"))
@@ -436,7 +438,7 @@ def main():
     ap.add_argument("--max-rounds", type=int, default=2, help="最大主优化轮数（默认 2）")
     ap.add_argument("--max-repairs", type=int, default=1, help="单轮最大自修复次数（默认 1）")
     ap.add_argument("--experience-db", default=None,
-                    help="经验库 JSON 路径（默认自动加载 experiments/v4_skills.json；传空串可禁用）")
+                    help="经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
     ap.add_argument("--equiv-tb", default="", help="等价验证激励模式（默认读 EQUIV_TB 或 file）")
     ap.add_argument("--mock", default="", help="零成本 Mock 测试模式")
     args = ap.parse_args()

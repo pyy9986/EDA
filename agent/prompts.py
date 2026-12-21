@@ -106,6 +106,24 @@ PORTFOLIO_DIRECTIVES: dict[str, str] = {
 }
 
 
+def should_use_experience(state: dict[str, Any]) -> bool:
+    """Skill-mode gate: off / always / on_stall (inject only after a stalled round)."""
+    mode = str(state.get("skill_mode", "always") or "always")
+    if mode == "off":
+        return False
+    if mode == "always":
+        return True
+    if mode == "on_stall":
+        r_idx = int(state.get("round_idx", 1))
+        stalled = (
+            int(state.get("no_improve_streak", 0)) > 0
+            or int(state.get("best_round", 0)) < r_idx - 1
+            or state.get("action_mode") == "depth_fix"
+        )
+        return r_idx > 1 and stalled
+    return True
+
+
 def format_tactical_hints(state: dict[str, Any]) -> str:
     ctype = state.get("circuit_type", "comb")
     base_hints = SEQ_HINTS if ctype == "seq" else COMB_HINTS
@@ -123,7 +141,7 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
     if focus in PORTFOLIO_DIRECTIVES:
         text += PORTFOLIO_DIRECTIVES[focus]
     db_path = state.get("experience_db", "")
-    if db_path:
+    if db_path and should_use_experience(state):
         from agent import experience
 
         s_hints, a_hints = experience.retrieve_experience(

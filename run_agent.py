@@ -69,11 +69,16 @@ def main() -> None:
                     help="等价性验证激励模式（默认 file，无预置 TB 时自动降级 auto）")
     ap.add_argument("--no-formal", action="store_true", help="跳过 L1 形式化验证，直接执行 L2 仿真")
     ap.add_argument("--formal-timeout", type=int, default=12, help="L1 形式化验证超时秒数（默认 12）")
-    ap.add_argument("--portfolio", action="store_true", help="按需启用轻量 2 路定向探索（Micro-Portfolio）")
+    ap.add_argument("--portfolio", action="store_true", default=True,
+                    help="兼容参数：轻量按需 2 路 Portfolio 默认开启")
+    ap.add_argument("--no-portfolio", action="store_true",
+                    help="显式关闭轻量按需 Portfolio（消融/排障用）")
     ap.add_argument("--local-mode", default="full", choices=["none", "src", "rtlil", "abc", "full"],
                     help="0-Token 本地跨层优化模式：none=关闭 / src=仅源码重写 / rtlil=仅RTLIL算术改写 / abc=仅四态隔离ABC / full=全栈")
     ap.add_argument("--experience-db", default=None,
-                    help="跨电路经验库 JSON 路径（默认自动加载 experiments/v4_skills.json；传空串可禁用）")
+                    help="跨电路经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
+    ap.add_argument("--skill-mode", default="always", choices=["off", "always", "on_stall"],
+                    help="技能库注入模式：off=禁用 / always=每轮注入 / on_stall=仅停滞后的后续轮注入")
     ap.add_argument("--tb-file", default="", help="手动指定 testbench 路径（仅单用例有效）")
     ap.add_argument("--env-file", default=os.path.join(SCRIPT_DIR, ".env"), help=".env 配置文件路径")
     ap.add_argument("--backend", default="", choices=["", "custom", "claude-cli"], help="覆盖 LLM 后端")
@@ -113,8 +118,10 @@ def main() -> None:
     t_all = time.time()
     is_batch = len(targets) > 1
 
-    default_exp_db = os.path.join(SCRIPT_DIR, "experiments", "v4_skills.json")
-    if args.mock and args.experience_db is None:
+    default_exp_db = os.path.join(SCRIPT_DIR, "experiments", "v5_skills_clean.json")
+    if args.skill_mode == "off":
+        resolved_exp_db = ""
+    elif args.mock and args.experience_db is None:
         resolved_exp_db = ""
     elif args.experience_db is not None:
         resolved_exp_db = args.experience_db
@@ -154,11 +161,12 @@ def main() -> None:
             "llm_timeout": args.llm_timeout,
             "eda_timeout": args.eda_timeout,
             "mock_mode": args.mock,
-            "enable_portfolio": bool(args.portfolio),
+            "enable_portfolio": bool(args.portfolio) and not bool(args.no_portfolio),
             "enable_formal": not bool(args.no_formal),
             "formal_timeout": int(args.formal_timeout),
             "local_mode": args.local_mode,
             "experience_db": resolved_exp_db,
+            "skill_mode": args.skill_mode,
             "record_csv": not args.no_csv,
             "start_time": time.time(),
         }

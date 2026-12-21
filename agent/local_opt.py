@@ -936,6 +936,10 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         "xsafe-deepsyn",
         'techmap\nopt -fast\nabc -g aig -script "+&get -n; &st; &deepsyn -I 4 -J 30 -T 2; &put"\nopt_clean',
     ),
+    (
+        "xsafe-depth-bal-rw",
+        'techmap\nopt -fast\nabc -g aig -script "+strash; balance; rewrite -l; refactor -l; balance; rewrite -z -l; balance; refactor -z -l; balance"\nopt_clean',
+    ),
 ]
 
 
@@ -1292,3 +1296,101 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
                 "reason": reason,
             }
     return None
+
+
+def _polish_depth_allowed(
+    cur_area: float,
+    cur_depth: int,
+    cand_area: float,
+    cand_depth: int,
+    base_depth: int,
+) -> bool:
+    """Reject tiny area gains that regress depth; allow only bounded depth-aware trades."""
+    if cand_area >= cur_area:
+        return False
+    if cand_depth <= cur_depth:
+        return True
+    area_drop = (cur_area - cand_area) / cur_area if cur_area > 0 else 0.0
+    return (
+        area_drop >= 0.015
+        and cand_depth <= min(base_depth, cur_depth + 2)
+    )
+
+
+def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Post-LLM zero-token ABC polish with an explicit depth-regression guard."""
+    top = state["top"]
+    baseline_rtl = state.get("baseline_rtl", "")
+    baseline_path = os.path.abspath(state["baseline_path"])
+    base_depth = int(state["base_depth"])
+    cur_area = float(state.get("candidate_area", state.get("best_area", 0.0)))
+    cur_depth = int(state.get("candidate_depth", state.get("best_depth", base_depth)))
+    work_dir = os.path.abspath(state["work_dir"])
+    recipe_map = dict(XSAFE_ABC_RECIPES)
+    recipes = [
+        ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
+        ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
+        ("xsafe-share", recipe_map["xsafe-share"]),
+    ]
+    best_result: dict[str, Any] | None = None
+    for rname, rcmd in recipes:
+        with tempfile.TemporaryDirectory(prefix=f"polish_{rname}_") as td:
+            cand = _generate_xsafe_abc_candidate(rtl, baseline_rtl, top, rname, rcmd, td)
+        if not cand:
+            continue
+        pdir = os.path.join(work_dir, f"polish_r{state.get('round_idx', 1)}_{rname}")
+        os.makedirs(pdir, exist_ok=True)
+        cpath = os.path.join(pdir, "cand.v")
+        with open(cpath, "w", encoding="utf-8") as fh:
+            fh.write(cand.rstrip() + "\n")
+        syn_ok, _ = eda.quick_syntax_check(cpath)
+        if not syn_ok:
+            continue
+        prof = eda.synthesize_and_profile(
+            cpath, top, pdir, tag=rname, timeout=int(state.get("eda_timeout", 120))
+        )
+        if not prof["ok"]:
+            continue
+        better, reason = eda.is_better_candidate(
+            prof["area"], prof["depth"], cur_area, cur_depth, base_depth
+        )
+        if not better:
+            continue
+        depth_safe = _polish_depth_allowed(
+            cur_area,
+            cur_depth,
+            float(prof["area"]),
+            int(prof["depth"]),
+            base_depth,
+        )
+        if not depth_safe:
+            continue
+        eq = eda.check_equivalence(
+            gold_rtl=baseline_path,
+            opt_rtl=cpath,
+            top=top,
+            equiv_dir=os.path.join(pdir, "equiv"),
+            tb_file=state.get("tb_file", ""),
+            equiv_tb_mode=state.get("equiv_tb_mode", "file"),
+            env_file=state.get("env_file", ".env"),
+            timeout=int(state.get("eda_timeout", 120)),
+            circuit_type=state.get("circuit_type", "auto"),
+            enable_formal=bool(state.get("enable_formal", True)),
+            formal_timeout=int(state.get("formal_timeout", 12)),
+        )
+        if not eq["ok"]:
+            continue
+        cur_area = float(prof["area"])
+        cur_depth = int(prof["depth"])
+        best_result = {
+            "rtl": cand,
+            "area": cur_area,
+            "depth": cur_depth,
+            "summary": prof["summary"],
+            "equiv_status": eq["status"],
+            "equiv_evidence": eq.get("evidence", ""),
+            "equiv_src": eq["tb_source"],
+            "recipe": rname,
+            "reason": reason,
+        }
+    return best_result

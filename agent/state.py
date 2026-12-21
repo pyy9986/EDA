@@ -36,6 +36,7 @@ class OptState(TypedDict, total=False):
     formal_timeout: int
     local_mode: str             # "none" | "src" | "rtlil" | "abc" | "full"
     experience_db: str
+    skill_mode: str             # "off" | "always" | "on_stall"
     seen_digests: list[str]
     post_abc_rescued: bool
     record_csv: bool
@@ -82,6 +83,8 @@ class OptState(TypedDict, total=False):
     best_equiv_evidence: str    # e.g. VERIFIED-SAT / VERIFIED-INDUCT / BOUNDED-k+SIM-AUTO
     accepted: bool
     no_improve_streak: int
+    stall_score: float
+    compact_best_rtl: str
 
     # ---- Pareto near-best cache (lower area, slightly above base_depth) ----
     near_best_rtl: str

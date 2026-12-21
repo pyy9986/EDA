@@ -267,6 +267,13 @@ def _call_openai_compat(prompt: str, cfg: dict[str, Any], temperature: float, ti
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
     }
+    # Only the DeepSeek family gets its vendor-specific thinking switch; other
+    # OpenAI-compatible gateways keep the plain request schema unless opted in.
+    if "deepseek" in str(model or "").lower() or bool(cfg.get("disable_thinking")):
+        payload["thinking"] = {"type": "disabled"}
+    max_output_tokens = int(cfg.get("max_output_tokens", 4096))
+    if max_output_tokens > 0:
+        payload["max_tokens"] = max_output_tokens
     if temperature is not None:
         payload["temperature"] = temperature
 

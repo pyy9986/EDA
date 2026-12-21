@@ -20,12 +20,13 @@ import re
 import sys
 import tempfile
 import time
+import json
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from agent import classifier, eda, graph, llm_client  # noqa: E402
+from agent import classifier, eda, experience, graph, llm_client, local_opt  # noqa: E402
 from agent.state import OptState  # noqa: E402
 
 
@@ -287,9 +288,14 @@ def test_scenarios() -> None:
         assert st9["llm_calls"] == 2, f"Expected 2 portfolio LLM calls in R1, got {st9['llm_calls']}"
         modes9 = [h["mode"] for h in st9["history"]]
         assert "portfolio_A" in modes9, f"Expected loser portfolio_A recorded in history, got {modes9}"
+        loser9 = next(h for h in st9["history"] if h["mode"] == "portfolio_A")
+        assert loser9["status"] == "PRESCREEN_SKIP", f"Portfolio loser should be PPA-prescreened: {loser9}"
+        fp = {"area": 1.23456, "depth": 7, "all_cells": [("X", 2, 1.23456)]}
+        assert graph._ppa_fingerprint(fp) == graph._ppa_fingerprint(dict(fp))
         print(
             f"[PASS] portfolio_flow: area {st9['base_area']:.3f}->{st9['best_area']:.3f}, "
-            f"equiv={st9['equiv_tb_source']}, calls={st9['llm_calls']}, history_modes={modes9}"
+            f"equiv={st9['equiv_tb_source']}, calls={st9['llm_calls']}, history_modes={modes9}, "
+            f"loser_status={loser9['status']}"
         )
 
         # 10. v4 zero-token cross-layer local_opt + SEARCH/REPLACE + anti-hardcoding
@@ -305,6 +311,76 @@ def test_scenarios() -> None:
                 assert not re.search(rf"\b{re.escape(tok)}\b", src, re.I), (
                     f"Hardcoded identifier '{tok}' found in {rel}!"
                 )
+        # v5e clean skill library: anonymity, confidence schema, anti-leak write guard.
+        clean_db = os.path.join(ROOT_DIR, "experiments", "v5_skills_clean.json")
+        clean_text = open(clean_db, encoding="utf-8").read()
+        clean_data = json.loads(clean_text)
+        forbidden_skill_tokens = forbidden + [
+            "SP", "FULL", "dividend_save", "dataOut", "stack_mem", "fifo",
+            "fifo_mac_ctrl", "iter_signed_alu",
+        ]
+        for tok in forbidden_skill_tokens:
+            assert not re.search(rf"\b{re.escape(tok)}\b", clean_text, re.I), (
+                f"Skill library leaked benchmark/signal identifier: {tok}"
+            )
+        assert not re.search(r"0x[0-9a-f]+|\b\d+'[bdh][0-9a-fx_]+\b|\.v:\d+", clean_text, re.I)
+        for entry in clean_data["skills"]:
+            assert entry["confidence"] in ("high", "medium")
+            assert len(entry["strategy"]) <= 60 and entry["trials"] >= entry["wins"] >= 1
+            assert experience._clean_entry(entry, "skill"), entry
+        for entry in clean_data["anti_patterns"]:
+            assert len(entry["lesson"]) <= 50 and experience._clean_entry(entry, "anti"), entry
+        hints, warnings = experience.retrieve_experience(clean_db, "comb", ["C"], limit=2)
+        assert hints and "合并为受控加减器" in hints[0], hints
+        assert len("\n".join(hints + warnings)) <= 180, (hints, warnings)
+        writable_db = os.path.join(td, "v5_skills_write_guard_probe.json")
+        writable = dict(clean_data)
+        writable["read_only"] = False
+        with open(writable_db, "w", encoding="utf-8") as fh:
+            json.dump(writable, fh, ensure_ascii=False)
+        n_before = len(experience._load_db(writable_db)["skills"])
+        experience.record_skill(
+            writable_db, "comb", ["C"], "共享互斥算术并保持原有采样边界", -1.0, -1.0
+        )
+        assert len(experience._load_db(writable_db)["skills"]) == n_before + 1
+        experience.record_skill(
+            writable_db, "comb", ["C"], "修复 SP 后 dataOut 保持 4'hF at rtl.v:12", -9.0, -9.0
+        )
+        experience.record_anti_pattern(
+            writable_db, "seq", ["E"], "反例输入 a=0x12345678 时首次差异不一致"
+        )
+        after = experience._load_db(writable_db)
+        assert len(after["skills"]) == n_before + 1 and len(after["anti_patterns"]) == len(clean_data["anti_patterns"])
+        experience.record_skill(clean_db, "comb", ["C"], "共享互斥算术并保持原有采样边界", -1.0, -1.0)
+        assert open(clean_db, encoding="utf-8").read() == clean_text, "clean skill DB must stay read-only"
+        # v5_core C pieces: R1 early-stop + stall score, portfolio prescreen/dedupe, depth-safe polish.
+        early_state = {
+            "case_name": "early_probe", "top": "dummy", "round_idx": 1, "repair_idx": 0,
+            "action_mode": "init",
+            "history": [{
+                "round": 1, "repair": 0, "mode": "init", "area": 88.0, "depth": 11,
+                "status": "PRESCREEN_SKIP", "tokens": 100, "note": "prescreen",
+            }],
+            "candidate_ok": False, "fail_stage": "prescreen", "last_error": "skip",
+            "equiv_status": "ERROR",
+            "best_rtl": "module dummy; endmodule\n", "best_area": 90.0, "best_depth": 10,
+            "best_summary": "", "best_round": 0, "best_equiv": "PASS",
+            "best_equiv_evidence": "VERIFIED-SAT", "accepted": True, "no_improve_streak": 0,
+            "base_area": 100.0, "base_depth": 10, "near_best_rtl": "", "near_best_area": 0.0,
+            "near_best_depth": 0, "near_best_summary": "", "near_best_round": 0,
+            "depth_fix_attempts": 0, "strategy": "langgraph_v4", "max_rounds": 2,
+            "patience": 2, "max_total_tokens": 30000, "total_tokens": 120,
+            "experience_db": "", "skill_mode": "off", "archetype_tags": ["A"],
+            "circuit_type": "comb",
+        }
+        early_upd = graph.evaluate_node(early_state)
+        assert early_upd["stop_reason"] == "r1_early_stop_local_significant", early_upd
+        assert abs(early_upd["stall_score"] - 1.0) < 1e-9, early_upd
+        assert local_opt._polish_depth_allowed(100.0, 20, 99.5, 21, 25) is False
+        assert local_opt._polish_depth_allowed(100.0, 20, 98.0, 21, 25) is True
+        assert local_opt._polish_depth_allowed(100.0, 20, 95.0, 23, 25) is False
+        assert local_opt._polish_depth_allowed(100.0, 20, 99.9, 20, 25) is True
+        print("[PASS] v5_core guards: R1 early-stop/stall + portfolio prescreen/fingerprint + polish depth guard")
         # Patch unit tests
         base_v = "module demo(input a, input b, output y);\n  wire t = a | b;\n  assign y = t;\nendmodule\n"
         patch_resp = (
