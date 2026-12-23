@@ -29,8 +29,10 @@ class OptState(TypedDict, total=False):
     eda_timeout: int
     mock_mode: str              # "" | "normal" | "syntax_repair" | "equiv_repair" | "degrade_rollback" | "depth_fix" | "portfolio"
     enable_portfolio: bool
+    enable_seq_portfolio: bool  # opt-in hard_seq two-way portfolio; v6_core default False
     portfolio_used: bool
     portfolio_focus: str
+    allow_bonus_round: bool     # opt-in +1 bonus round; v6_core default False
     preverified: bool
     enable_formal: bool
     formal_timeout: int

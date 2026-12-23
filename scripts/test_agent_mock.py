@@ -505,10 +505,19 @@ def test_scenarios() -> None:
 
         # v6d sequential portfolio routing and generic directives.
         seq_state = {
-            "enable_portfolio": True, "portfolio_used": False, "action_mode": "init",
+            "enable_portfolio": True, "enable_seq_portfolio": True,
+            "portfolio_used": False, "action_mode": "init",
             "max_total_tokens": 30000, "total_tokens": 0, "base_area": 100.0,
             "best_area": 100.0, "circuit_type": "seq", "archetype_tags": ["E"],
         }
+        seq_state_default = {k: v for k, v in seq_state.items() if k != "enable_seq_portfolio"}
+        assert not graph._should_trigger_portfolio(seq_state_default)
+        assert not graph._should_trigger_portfolio(
+            dict(seq_state_default, action_mode="refine", accepted=False, stall_score=2.0)
+        )
+        assert graph._should_trigger_portfolio(
+            dict(seq_state_default, circuit_type="comb", archetype_tags=["C"])
+        )
         assert graph._should_trigger_portfolio(seq_state)
         assert graph._should_trigger_portfolio(dict(seq_state, archetype_tags=["B", "E"]))
         assert not graph._should_trigger_portfolio(dict(seq_state, best_area=97.0))
@@ -521,6 +530,19 @@ def test_scenarios() -> None:
         assert not graph._should_trigger_portfolio(
             dict(seq_state, action_mode="refine", accepted=False, stall_score=1.0)
         )
+        rank_good = {
+            "verified_ok": False, "synth_ok": True, "extract_ok": True,
+            "fail_stage": "equiv", "status": "EQUIV_FAIL", "area": 20.0, "depth": 5,
+            "error": "L2 诊断摘要: 端口通过率 3/4 100%波形一致",
+        }
+        rank_bad = dict(rank_good, area=10.0, error="L2 诊断摘要: 端口通过率 1/4 100%波形一致")
+        assert graph._portfolio_rank(rank_good, 10) < graph._portfolio_rank(rank_bad, 10)
+        assert graph._portfolio_rank(rank_good, 10, both_equiv_fail=False) > graph._portfolio_rank(
+            rank_bad, 10, both_equiv_fail=False
+        )
+        no_rate_small = dict(rank_good, area=5.0, error="no diagnostics")
+        no_rate_large = dict(rank_good, area=10.0, error="no diagnostics")
+        assert graph._portfolio_rank(no_rate_small, 10) < graph._portfolio_rank(no_rate_large, 10)
         assert graph._portfolio_branches("seq") == [
             ("A", "seq_ctrl_flatten", "portfolio_A"),
             ("B", "seq_datapath_balance", "portfolio_B"),
@@ -557,12 +579,16 @@ def test_scenarios() -> None:
             "accepted": False, "best_area": 100.0, "best_depth": 10,
             "base_area": 100.0, "base_depth": 10, "depth_fix_attempts": 0,
             "candidate_ok": False, "fail_stage": "prescreen", "last_error": "x",
-            "equiv_status": "SKIP",
+            "equiv_status": "SKIP", "allow_bonus_round": True,
         })
         upd_bonus = graph.evaluate_node(bonus)
         assert upd_bonus["stop_reason"] == "" and upd_bonus["round_idx"] == 3
         assert upd_bonus["action_mode"] == "depth_fix"
         assert upd_bonus["depth_fix_attempts"] == 1
+        bonus_default = dict(bonus, allow_bonus_round=False)
+        assert graph.evaluate_node(bonus_default)["stop_reason"].startswith("max_rounds_reached")
+        bonus_missing = {k: v for k, v in bonus.items() if k != "allow_bonus_round"}
+        assert graph.evaluate_node(bonus_missing)["stop_reason"].startswith("max_rounds_reached")
         assert not graph.evaluate_node(bonus, allow_bonus_round=False)["stop_reason"] == ""
         hard_cap = dict(bonus, round_idx=3)
         assert graph.evaluate_node(hard_cap)["stop_reason"].startswith("max_rounds_reached")

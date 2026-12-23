@@ -248,6 +248,7 @@ def _should_trigger_portfolio(state: OptState) -> bool:
     )
     hard_seq = (
         state.get("circuit_type") == "seq"
+        and bool(state.get("enable_seq_portfolio", False))
         and bool(tags & {"E"})
         and local_gain < 0.02
         and int(state.get("total_tokens", 0)) < int(max_tokens * 0.60)
@@ -291,7 +292,24 @@ def _portfolio_branches(circuit_type: str) -> list[tuple[str, str, str]]:
     ]
 
 
-def _portfolio_rank(item: dict[str, Any], base_depth: int) -> tuple[int, float, int]:
+def _equiv_port_pass_rate(item: dict[str, Any]) -> float | None:
+    """Parse the L2 port pass-rate (k/N) from a failed portfolio branch."""
+    if item.get("verified_ok") or item.get("fail_stage") != "equiv":
+        return None
+    if not str(item.get("status", "")).startswith("EQUIV_FAIL"):
+        return None
+    m = re.search(r"端口通过率\s*(\d+)\s*/\s*(\d+)", str(item.get("error", "")))
+    if not m:
+        return None
+    passed, total = int(m.group(1)), int(m.group(2))
+    if total <= 0 or passed > total:
+        return None
+    return passed / total
+
+
+def _portfolio_rank(
+    item: dict[str, Any], base_depth: int, both_equiv_fail: bool = True
+) -> tuple[Any, ...]:
     """Lower tuple is better."""
     if item["verified_ok"]:
         area = float(item["area"])
@@ -302,6 +320,10 @@ def _portfolio_rank(item: dict[str, Any], base_depth: int) -> tuple[int, float, 
             return (1, area, depth)
         return (2, area, depth)
     if item["synth_ok"]:
+        if both_equiv_fail:
+            rate = _equiv_port_pass_rate(item)
+            if rate is not None:
+                return (3, -rate, float(item.get("area") or 1e9), int(item.get("depth") or 10**6))
         return (3, float(item.get("area") or 1e9), int(item.get("depth") or 10**6))
     if item["extract_ok"]:
         return (4, 1e9, 10**6)
@@ -611,8 +633,20 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             "ltp_steps": prof.get("ltp_steps", []),
         })
 
-    # Choose best branch; record loser(s) in history so token accounting stays exact
-    ranked = sorted(results, key=lambda it: _portfolio_rank(it, base_depth))
+    # Choose best branch; record loser(s) in history so token accounting stays exact.
+    # If both branches failed equivalence, prefer the one whose L2 VCD summary shows
+    # a higher port pass-rate; fall back to original area/depth order if unparseable.
+    both_equiv_fail = bool(results) and all(
+        (not it.get("verified_ok"))
+        and it.get("fail_stage") == "equiv"
+        and str(it.get("status", "")).startswith("EQUIV_FAIL")
+        for it in results
+    )
+    if both_equiv_fail and not all(_equiv_port_pass_rate(it) is not None for it in results):
+        both_equiv_fail = False
+    ranked = sorted(
+        results, key=lambda it: _portfolio_rank(it, base_depth, both_equiv_fail=both_equiv_fail)
+    )
     winner = ranked[0]
     history = list(state.get("history", []))
     for loser in ranked[1:]:
@@ -1004,9 +1038,13 @@ def route_after_verify(state: OptState) -> Literal["optimize", "evaluate", "repo
     return "evaluate"
 
 
-def evaluate_node(state: OptState, allow_bonus_round: bool = True) -> dict[str, Any]:
+def evaluate_node(
+    state: OptState, allow_bonus_round: bool | None = None
+) -> dict[str, Any]:
     """Node 4: Update Best-so-far, record trajectory, and decide next round or stop."""
     case_name = state.get("case_name", state.get("top", ""))
+    if allow_bonus_round is None:
+        allow_bonus_round = bool(state.get("allow_bonus_round", False))
     r_idx = int(state.get("round_idx", 1))
     rep_idx = int(state.get("repair_idx", 0))
     mode = state.get("action_mode", "init")
