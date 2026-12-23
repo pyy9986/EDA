@@ -500,7 +500,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
 
         is_better, b_reason = eda.is_better_candidate(
             prof["area"], prof["depth"], float(state.get("best_area", base_area)),
-            int(state.get("best_depth", base_depth)), base_depth,
+            int(state.get("best_depth", base_depth)), base_depth, base_area=base_area,
         )
         is_near, near_reason = eda.is_near_best_candidate(
             prof["area"], prof["depth"], float(state.get("best_area", base_area)), base_depth,
@@ -884,6 +884,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
         is_better, b_reason = eda.is_better_candidate(
             prof["area"], prof["depth"],
             float(state["best_area"]), int(state["best_depth"]), int(state["base_depth"]),
+            base_area=float(state["base_area"]),
         )
         is_near, _ = eda.is_near_best_candidate(
             prof["area"], prof["depth"],
@@ -1016,6 +1017,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             best_area=best_area,
             best_depth=best_depth,
             base_depth=base_depth,
+            base_area=base_area,
         )
         if better:
             prev_best_area = best_area

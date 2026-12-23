@@ -427,6 +427,81 @@ def test_scenarios() -> None:
                 f"  - {cname}: 0-Token area {res_loc['base_area']:.3f}->{res_loc['best_area']:.3f}, "
                 f"ltp {res_loc['base_depth']}->{res_loc['best_depth']}, equiv={res_loc['best_equiv']}"
             )
+
+        # v6c PPA weight guard: tiny area gain may not buy a large depth regression.
+        assert eda.is_better_candidate(
+            63.042, 51, 63.840, 48, 51, base_area=76.342
+        ) == (False, "depth_regression_outweighs_area_gain")
+        assert eda.is_better_candidate(
+            222.376, 76, 227.962, 70, 80, base_area=238.602
+        ) == (False, "depth_regression_outweighs_area_gain")
+        assert eda.is_better_candidate(99.0, 10, 100.0, 10, 10, base_area=100.0)[0]
+        assert not eda.is_better_candidate(100.0, 9, 100.0, 10, 10, base_area=100.0)[0]
+        assert eda.is_better_candidate(93.0, 11, 100.0, 10, 20, base_area=200.0)[0]
+        # Backward compatibility when base_area is omitted.
+        assert eda.is_better_candidate(99.0, 10, 100.0, 10, 10)[0]
+        print("[PASS] v6c PPA weight guard: area/depth trade + baseline area red line")
+
+        # v6c fake-taint fix for pure two-state sources, explicit-x guard unchanged.
+        c3_path = os.path.join(ROOT_DIR, "case", "case3", "rtl.v")
+        c3_src = open(c3_path, encoding="utf-8").read()
+        assert not local_opt._has_explicit_xz(c3_src)
+        c3_doc = local_opt._elaborate_json(c3_src, eda.detect_top(c3_path), os.path.join(td, "v6c_taint_c3"))
+        assert c3_doc
+        assert len(local_opt._tainted_bits(c3_doc["modules"][eda.detect_top(c3_path)])) == 0
+        c2_path = os.path.join(ROOT_DIR, "case", "case2", "rtl.v")
+        c2_src = open(c2_path, encoding="utf-8").read()
+        assert local_opt._has_explicit_xz(c2_src)
+        c2_doc = local_opt._elaborate_json(c2_src, eda.detect_top(c2_path), os.path.join(td, "v6c_taint_c2"))
+        assert c2_doc and local_opt._tainted_bits(c2_doc["modules"][eda.detect_top(c2_path)])
+        assert local_opt._trim_unsigned(["a", "b", "0", "0"]) == ["a", "b"]
+        print("[PASS] v6c fake-taint fix: no-explicit-x pure 2-state taint=0; explicit-x kept")
+
+        # v6c three new RTLIL arithmetic rules: candidate generation + equivalence.
+        rule_probes = [
+            (
+                "v6c_carry_probe",
+                "carry-fuse-bk",
+                "module carry_probe(input [15:0] a, input [15:0] b, input cin, output [16:0] y);\n"
+                "  assign y = a + b + cin;\nendmodule\n",
+            ),
+            (
+                "v6c_bk_probe",
+                "bk-all12",
+                "module bk_probe(input [31:0] a, input [31:0] b, output [31:0] y);\n"
+                "  assign y = a + b;\nendmodule\n",
+            ),
+            (
+                "v6c_absdiff_probe",
+                "abs-diff-add-share",
+                "module absdiff_probe(input [7:0] a, input [7:0] b, output [8:0] d1, "
+                "output [8:0] d2, output gt);\n"
+                "  assign d1 = {1'b0, a} - {1'b0, b};\n"
+                "  assign d2 = {1'b0, b} - {1'b0, a};\n"
+                "  assign gt = (a > b);\nendmodule\n",
+            ),
+        ]
+        for tag, rule_mode, rule_src in rule_probes:
+            rdir = os.path.join(td, tag)
+            os.makedirs(rdir, exist_ok=True)
+            top_name = rule_src.split("module ")[1].split("(")[0].strip()
+            base_path = os.path.join(rdir, "base.v")
+            open(base_path, "w", encoding="utf-8").write(rule_src)
+            rule_cand = local_opt._generate_arith_candidate(
+                rule_src, rule_src, top_name, rule_mode, os.path.join(rdir, "gen")
+            )
+            assert rule_cand, f"{rule_mode} produced no candidate"
+            cand_path = os.path.join(rdir, "cand.v")
+            open(cand_path, "w", encoding="utf-8").write(rule_cand)
+            rule_eq = eda.check_equivalence(
+                gold_rtl=base_path, opt_rtl=cand_path, top=top_name,
+                equiv_dir=os.path.join(rdir, "equiv"), tb_file="",
+                equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+                enable_formal=True, formal_timeout=10,
+            )
+            assert rule_eq["status"] == "PASS", f"{rule_mode} equivalence failed: {rule_eq}"
+            print(f"  - {rule_mode}: candidate generated, equivalence {rule_eq['status']} ({rule_eq['evidence']})")
+        print("[PASS] v6c RTLIL arith v2: carry-in add fusion + Brent-Kung + abs-diff share")
         print("[PASS] v4_local_opt_and_patch: 反硬编码 + SEARCH/REPLACE + 0-Token 跨层优化全通过！")
 
     print("\n========================================================")

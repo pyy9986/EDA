@@ -35,6 +35,9 @@ from agent import classifier, eda  # noqa: E402
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 SEQ_CELL_RE = re.compile(r"\$(?:a?ldff|[as]?dff|dlatch|ff|sr|mem)\w*")
 _KEEP_UNDEFINED = "opt_expr -keepdc\nopt_merge\nopt_clean"
+# Remove the unreachable proc_mux default-x inputs generated for complete
+# two-state always blocks without enabling four-state don't-care preservation.
+_DROP_UNDEFINED = "opt_expr -mux_undef\nopt_merge\nopt_clean"
 
 
 def _strip_comments(code: str) -> str:
@@ -448,6 +451,25 @@ def _pad_unsigned(bits: list[Any], width: int) -> list[Any]:
     return (list(bits) + ["0"] * width)[:width]
 
 
+def _trim_unsigned(bits: list[Any]) -> list[Any]:
+    """Drop high-order constant zeros from an unsigned operand bit vector."""
+    out = list(bits)
+    while len(out) > 1 and out[-1] == "0":
+        out.pop()
+    return out
+
+
+def _has_explicit_xz(source: str) -> bool:
+    """Detect explicit x/z/? literals or a default-x branch in RTL source."""
+    clean = _strip_comments(source or "")
+    pattern = re.compile(
+        r"(?:\d+\s*)?'[bdhBDH][0-9a-fA-F_xXzZ?]*[xXzZ?][0-9a-fA-F_xXzZ?]*(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_])'[xXzZ?](?![A-Za-z0-9_])"
+        r"|\bdefault\s*:\s*[^;\n]*\b[xXzZ?]\b"
+    )
+    return bool(pattern.search(clean))
+
+
 def _tainted_bits(mod: dict[str, Any]) -> set[int]:
     """Conservatively mark integer bit IDs transitively tainted by literal 'x' or 'z'."""
     tainted: set[int] = set()
@@ -616,6 +638,106 @@ class PrefixBuilder:
         sums = [self.XOR(p0[i], cin if i == 0 else g[i - 1]) for i in range(w)]
         return sums, g, p
 
+    def brent_kung_gp(self, g_in: list[Any], p_in: list[Any]) -> tuple[list[Any], list[Any]]:
+        """Low-fanout (<=2) Brent-Kung inclusive prefix network for (G, P) pairs."""
+        n = len(g_in)
+        if n == 0:
+            return [], []
+        g, p = list(g_in), list(p_in)
+        height = max(1, (n - 1).bit_length()) if n > 1 else 0
+
+        def combine(g_old, p_old, g_new, p_new, i: int, j: int) -> None:
+            # Node i absorbs the lower-order prefix j:
+            # G_i' = G_i | (P_i & G_j), P_i' = P_i & P_j.
+            g_new[i] = self.OR(g_old[i], self.AND(p_old[i], g_old[j]))
+            p_new[i] = self.AND(p_old[i], p_old[j])
+
+        # Up-sweep: build group prefixes at the right edge of each power-of-two block.
+        for d in range(height):
+            step = 1 << (d + 1)
+            half = 1 << d
+            ng, np = list(g), list(p)
+            for k in range(0, n, step):
+                i = k + step - 1
+                j = k + half - 1
+                if i < n:
+                    combine(g, p, ng, np, i, j)
+            g, p = ng, np
+
+        # Down-sweep: distribute the remaining prefixes with at most two fans per node.
+        for d in range(height - 2, -1, -1):
+            step = 1 << (d + 1)
+            half = 1 << d
+            ng, np = list(g), list(p)
+            for k in range(0, n, step):
+                i = k + 3 * half - 1
+                j = k + step - 1
+                if i < n:
+                    combine(g, p, ng, np, i, j)
+            g, p = ng, np
+        return g, p
+
+    def add_bk(
+        self,
+        a_bits: list[Any],
+        b_bits: list[Any],
+        cin: Any = "0",
+        out_width: int | None = None,
+    ):
+        """Brent-Kung variant of add() with max fanout 2 and lower wiring cost."""
+        w = out_width or max(len(a_bits), len(b_bits))
+        a = _pad_unsigned(a_bits, w)
+        b = _pad_unsigned(b_bits, w)
+        if all(bit == "0" for bit in b) and cin == "0":
+            return a, ["0"] * w, ["0"] * w
+        p0 = [self.XOR(a[i], b[i]) for i in range(w)]
+        g0 = [self.AND(a[i], b[i]) for i in range(w)]
+        g_init = list(g0)
+        if cin != "0":
+            g_init[0] = self.OR(g0[0], self.AND(p0[0], cin))
+        g, p = self.brent_kung_gp(g_init, p0)
+        sums = [self.XOR(p0[i], cin if i == 0 else g[i - 1]) for i in range(w)]
+        return sums, g, p
+
+
+def apply_brent_kung_arithmetic(
+    doc: dict[str, Any], top: str, variant: str = "widest", min_width: int = 12
+) -> bool:
+    """Selectively replace unsigned $add cells with Brent-Kung prefix adders.
+
+    variant="widest": replace only the single widest eligible $add.
+    variant="all":    replace every eligible $add with width >= min_width.
+    """
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+    for cname, cell in list(mod.get("cells", {}).items()):
+        if cell.get("type") != "$add" or not _is_unsigned(cell):
+            continue
+        a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
+        if len(y) < 6 or any(bit in tainted for bit in a + b):
+            continue
+        candidates.append((len(y), len(a) + len(b), cname, cell))
+    if not candidates:
+        return False
+    if variant == "widest":
+        candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        selected = candidates[:1]
+    else:
+        selected = [item for item in candidates if item[0] >= min_width]
+        selected.sort(key=lambda item: (-item[0], item[2]))
+    if not selected:
+        return False
+
+    pb = PrefixBuilder(mod)
+    changed = False
+    for width, _span, cname, cell in selected:
+        a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
+        sums, _, _ = pb.add_bk(a, b, cin="0", out_width=width)
+        pb.assign_bus(cname, sums, y)
+        changed = True
+    return changed
+
 
 def apply_addsub_mux_sharing(doc: dict[str, Any], top: str, use_sklansky: bool = False) -> bool:
     """Fuse $add(A,B) + $sub(A,B) feeding a $mux into one controlled adder-subtractor."""
@@ -629,8 +751,7 @@ def apply_addsub_mux_sharing(doc: dict[str, Any], top: str, use_sklansky: bool =
             a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
             if len(y) < 6 or any(bit in tainted for bit in a + b):
                 continue
-            w = len(y)
-            pa, pb_in = tuple(_pad_unsigned(a, w)), tuple(_pad_unsigned(b, w))
+            pa, pb_in = tuple(_trim_unsigned(a)), tuple(_trim_unsigned(b))
             if cell["type"] == "$add":
                 adds[(pa, pb_in)] = (cname, cell)
                 adds[(pb_in, pa)] = (cname, cell)
@@ -657,7 +778,8 @@ def apply_addsub_mux_sharing(doc: dict[str, Any], top: str, use_sklansky: bool =
                 sub_sel = pb.NOT(ms)
             else:
                 continue
-            a_bits, b_bits = list(key[0]), list(key[1])
+            a_bits = _pad_unsigned(list(key[0]), w)
+            b_bits = _pad_unsigned(list(key[1]), w)
             b_xor = [pb.XOR(b_bits[i], sub_sel) for i in range(w)]
             if use_sklansky:
                 res_bits, _, _ = pb.add(a_bits, b_xor, cin=sub_sel, out_width=w)
@@ -682,6 +804,70 @@ def apply_addsub_mux_sharing(doc: dict[str, Any], top: str, use_sklansky: bool =
     return changed
 
 
+def apply_carry_in_add_fusion(doc: dict[str, Any], top: str) -> bool:
+    """Fuse $add($add(A, B), cin) where one outer addend is a 1-bit carry-in.
+
+    Uses the low-bit encoding A_ext = (A << 1) | cin, B_ext = (B << 1) | cin
+    and takes bits [1:W_out+1], which equals (A + B + cin) mod 2^W_out without
+    truncating the carry-in or any sum bit.
+    """
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+    add_by_y: dict[tuple[Any, ...], str] = {}
+    for cname, cell in list(mod.get("cells", {}).items()):
+        if cell.get("type") == "$add" and _is_unsigned(cell):
+            add_by_y[tuple(cell["connections"]["Y"])] = cname
+
+    pb = PrefixBuilder(mod)
+    changed = False
+    for cname, cell in list(mod.get("cells", {}).items()):
+        if cname not in mod["cells"] or cell.get("type") != "$add" or not _is_unsigned(cell):
+            continue
+        a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
+        if len(y) < 6 or any(bit in tainted for bit in a + b + y):
+            continue
+        cin_bit: Any = None
+        other: list[Any] | None = None
+        for op_bits, cin_bits in ((a, b), (b, a)):
+            nz = [i for i, bit in enumerate(cin_bits) if bit != "0"]
+            if len(nz) == 1 and nz[0] == 0:
+                cin_bit = cin_bits[0]
+                other = list(op_bits)
+                break
+        if cin_bit is None or other is None:
+            continue
+        inner_name = add_by_y.get(tuple(other))
+        if not inner_name or inner_name == cname or inner_name not in mod["cells"]:
+            continue
+        inner = mod["cells"][inner_name]
+        if inner.get("type") != "$add" or not _is_unsigned(inner):
+            continue
+        ia, ib = inner["connections"]["A"], inner["connections"]["B"]
+        iy = inner["connections"]["Y"]
+        w_out = len(y)
+        if len(iy) != w_out or len(other) != w_out:
+            continue
+        if any(bit in tainted for bit in ia + ib + iy):
+            continue
+        a_ext = [cin_bit] + _pad_unsigned(ia, w_out)
+        b_ext = [cin_bit] + _pad_unsigned(ib, w_out)
+        y_ext = [pb.new_bit() for _ in range(w_out + 1)]
+        mod["cells"][f"$cadd_{next(pb.ids)}"] = {
+            "hide_name": 1,
+            "type": "$add",
+            "parameters": {
+                "A_SIGNED": 0, "B_SIGNED": 0,
+                "A_WIDTH": w_out + 1, "B_WIDTH": w_out + 1, "Y_WIDTH": w_out + 1,
+            },
+            "attributes": {},
+            "port_directions": {"A": "input", "B": "input", "Y": "output"},
+            "connections": {"A": a_ext, "B": b_ext, "Y": y_ext},
+        }
+        pb.assign_bus(cname, y_ext[1 : w_out + 1], y)
+        changed = True
+    return changed
+
+
 def _collect_cmp_sub_matches(
     mod: dict[str, Any],
 ) -> tuple[
@@ -696,8 +882,8 @@ def _collect_cmp_sub_matches(
         a, b = cell["connections"]["A"], cell["connections"]["B"]
         if any(bit in tainted for bit in a + b):
             continue
-        w = max(len(a), len(b))
-        subs.setdefault((tuple(_pad_unsigned(a, w)), tuple(_pad_unsigned(b, w))), []).append((cname, cell))
+        key = (tuple(_trim_unsigned(a)), tuple(_trim_unsigned(b)))
+        subs.setdefault(key, []).append((cname, cell))
 
     matched = []
     for cname, cell in list(mod["cells"].items()):
@@ -706,12 +892,13 @@ def _collect_cmp_sub_matches(
         ca, cb_in = cell["connections"]["A"], cell["connections"]["B"]
         if any(bit in tainted for bit in ca + cb_in):
             continue
-        w = max(len(ca), len(cb_in))
-        pa, pb_in = tuple(_pad_unsigned(ca, w)), tuple(_pad_unsigned(cb_in, w))
+        pa, pb_in = tuple(_trim_unsigned(ca)), tuple(_trim_unsigned(cb_in))
         if (pb_in, pa) in subs:
             inv = {"lt": "gt", "gt": "lt", "le": "ge", "ge": "le"}[cell["type"][1:]]
+            w = max(len(pa), len(pb_in))
             matched.append((cname, cell, (pb_in, pa), inv, w))
         elif (pa, pb_in) in subs:
+            w = max(len(pa), len(pb_in))
             matched.append((cname, cell, (pa, pb_in), cell["type"][1:], w))
     return subs, matched
 
@@ -732,7 +919,8 @@ def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") ->
         if key not in subs:
             continue
         cy = cell["connections"]["Y"]
-        a_sub, b_sub = list(key[0]), list(key[1])
+        a_sub = _pad_unsigned(list(key[0]), w)
+        b_sub = _pad_unsigned(list(key[1]), w)
         use_skl = (mode == "all_sklansky") or (mode == "hybrid" and idx % 2 == 1)
         if not use_skl:
             dy = [pb.new_bit() for _ in range(w + 1)]
@@ -775,6 +963,149 @@ def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") ->
             sy = sc["connections"]["Y"]
             pb.assign_bus(sname, [diff[i] if i < w else pb.NOT(ge_bit) for i in range(len(sy))], sy)
     return True
+
+
+def apply_abs_diff_add_share(doc: dict[str, Any], top: str) -> bool:
+    """Share one extended subtractor across $sub(A,B)+$sub(B,A) and comparators.
+
+    diff = {0,A} - {0,B} (W+1 bits) gives both the primary difference and the
+    borrow bit diff[W] = (A < B).  The reverse subtractor becomes -diff via
+    $neg, and optional $gt/$lt/$ge/$le cells are rebuilt from borrow plus a
+    nonzero flag instead of duplicating wide comparators.
+    """
+    mod = doc["modules"][top]
+    tainted = _tainted_bits(mod)
+
+    sub_groups: dict[tuple[tuple[Any, ...], tuple[Any, ...]], list[tuple[str, dict[str, Any]]]] = {}
+    for cname, cell in list(mod.get("cells", {}).items()):
+        if cell.get("type") != "$sub" or not _is_unsigned(cell):
+            continue
+        a, b = cell["connections"]["A"], cell["connections"]["B"]
+        if any(bit in tainted for bit in a + b):
+            continue
+        at, bt = tuple(_trim_unsigned(a)), tuple(_trim_unsigned(b))
+        if at == bt or max(len(at), len(bt)) < 6:
+            continue
+        sub_groups.setdefault((at, bt), []).append((cname, cell))
+
+    cmp_entries: list[tuple[str, dict[str, Any], tuple[Any, ...], tuple[Any, ...]]] = []
+    for cname, cell in list(mod.get("cells", {}).items()):
+        if cell.get("type") not in ("$gt", "$lt", "$ge", "$le") or not _is_unsigned(cell):
+            continue
+        a, b = cell["connections"]["A"], cell["connections"]["B"]
+        if any(bit in tainted for bit in a + b):
+            continue
+        cmp_entries.append((cname, cell, tuple(_trim_unsigned(a)), tuple(_trim_unsigned(b))))
+
+    keys = [k for k in sub_groups if (k[1], k[0]) in sub_groups]
+    keys.sort(key=str)
+    seen: set[frozenset] = set()
+    pb = PrefixBuilder(mod)
+    changed = False
+
+    for a_key, b_key in keys:
+        # Process each unordered operand pair once, with a deterministic orientation.
+        if str((a_key, b_key)) > str((b_key, a_key)):
+            continue
+        pair_id = frozenset((a_key, b_key))
+        if pair_id in seen:
+            continue
+        seen.add(pair_id)
+        cells_ab = sub_groups.get((a_key, b_key), [])
+        cells_ba = sub_groups.get((b_key, a_key), [])
+        if not cells_ab or not cells_ba:
+            continue
+        w = max(len(a_key), len(b_key))
+        a_ext = _pad_unsigned(list(a_key), w) + ["0"]
+        b_ext = _pad_unsigned(list(b_key), w) + ["0"]
+        diff_bits = [pb.new_bit() for _ in range(w + 1)]
+        mod["cells"][f"$abd_diff_{next(pb.ids)}"] = {
+            "hide_name": 1,
+            "type": "$sub",
+            "parameters": {
+                "A_SIGNED": 0, "B_SIGNED": 0,
+                "A_WIDTH": w + 1, "B_WIDTH": w + 1, "Y_WIDTH": w + 1,
+            },
+            "attributes": {},
+            "port_directions": {"A": "input", "B": "input", "Y": "output"},
+            "connections": {"A": a_ext, "B": b_ext, "Y": diff_bits},
+        }
+        for cname, sc in cells_ab:
+            sy = sc["connections"]["Y"]
+            vals = [diff_bits[i] if i <= w else diff_bits[w] for i in range(len(sy))]
+            pb.assign_bus(cname, vals, sy)
+        neg_bits = [pb.new_bit() for _ in range(w + 1)]
+        mod["cells"][f"$abd_neg_{next(pb.ids)}"] = {
+            "hide_name": 1,
+            "type": "$neg",
+            "parameters": {"A_SIGNED": 0, "A_WIDTH": w + 1, "Y_WIDTH": w + 1},
+            "attributes": {},
+            "port_directions": {"A": "input", "Y": "output"},
+            "connections": {"A": diff_bits, "Y": neg_bits},
+        }
+        for cname, sc in cells_ba:
+            sy = sc["connections"]["Y"]
+            vals = [neg_bits[i] if i <= w else neg_bits[w] for i in range(len(sy))]
+            pb.assign_bus(cname, vals, sy)
+
+        borrow = diff_bits[w]
+        not_borrow = pb.NOT(borrow)
+        cache: dict[str, Any] = {"borrow": borrow, "not_borrow": not_borrow}
+
+        def _nonzero() -> Any:
+            if "nz" not in cache:
+                nz = pb.new_bit()
+                mod["cells"][f"$abd_nz_{next(pb.ids)}"] = {
+                    "hide_name": 1,
+                    "type": "$reduce_or",
+                    "parameters": {"A_SIGNED": 0, "A_WIDTH": w, "Y_WIDTH": 1},
+                    "attributes": {},
+                    "port_directions": {"A": "input", "Y": "output"},
+                    "connections": {"A": diff_bits[:w], "Y": [nz]},
+                }
+                cache["nz"] = nz
+            return cache["nz"]
+
+        def _gt() -> Any:
+            if "gt" not in cache:
+                cache["gt"] = pb.AND(not_borrow, _nonzero())
+            return cache["gt"]
+
+        def _le() -> Any:
+            if "le" not in cache:
+                cache["le"] = pb.OR(borrow, pb.NOT(_nonzero()))
+            return cache["le"]
+
+        for cname, cc, ca_key, cb_key in cmp_entries:
+            if (ca_key, cb_key) == (a_key, b_key):
+                swapped = False
+            elif (ca_key, cb_key) == (b_key, a_key):
+                swapped = True
+            else:
+                continue
+            kind = cc["type"][1:]
+            if not swapped:
+                if kind == "gt":
+                    bit = _gt()
+                elif kind == "lt":
+                    bit = borrow
+                elif kind == "ge":
+                    bit = not_borrow
+                else:
+                    bit = _le()
+            else:
+                if kind == "gt":
+                    bit = borrow
+                elif kind == "lt":
+                    bit = _gt()
+                elif kind == "ge":
+                    bit = _le()
+                else:
+                    bit = not_borrow
+            cy = cc["connections"]["Y"]
+            pb.assign_bus(cname, [bit] + ["0"] * (len(cy) - 1), cy)
+        changed = True
+    return changed
 
 
 def apply_sklansky_arithmetic(doc: dict[str, Any], top: str) -> bool:
@@ -925,9 +1256,11 @@ def partition_2state_subcircuit(doc: dict[str, Any], top: str, submod_name: str)
 
 
 RTLIL_ARITH_RULES = [
+    "abs-diff-add-share",
     "addsub-mux-share",
     "hybrid-cmp-sub",
     "cmp-sub-all-sklansky",
+    "carry-fuse-bk",
     "sklansky-arith",
 ]
 
@@ -991,7 +1324,9 @@ def _local_seed_key(rtl: str) -> str:
     return re.sub(r"\s+", " ", _strip_comments(rtl or "")).strip()
 
 
-def _elaborate_json(source: str, top: str, work_dir: str, opts: str = _KEEP_UNDEFINED) -> dict[str, Any] | None:
+def _elaborate_json(source: str, top: str, work_dir: str, opts: str | None = None) -> dict[str, Any] | None:
+    if opts is None:
+        opts = _KEEP_UNDEFINED if _has_explicit_xz(source) else _DROP_UNDEFINED
     os.makedirs(work_dir, exist_ok=True)
     in_v = os.path.join(work_dir, "input.v")
     with open(in_v, "w", encoding="utf-8") as fh:
@@ -1013,7 +1348,7 @@ def _elaborate_json(source: str, top: str, work_dir: str, opts: str = _KEEP_UNDE
 
 
 def _has_single_cmp_sub_pair(source: str, top: str, work_dir: str) -> bool:
-    doc = _elaborate_json(source, top, work_dir, opts=_KEEP_UNDEFINED)
+    doc = _elaborate_json(source, top, work_dir)
     if not doc or top not in doc.get("modules", {}):
         return False
     _, matched = _collect_cmp_sub_matches(doc["modules"][top])
@@ -1021,7 +1356,11 @@ def _has_single_cmp_sub_pair(source: str, top: str, work_dir: str) -> bool:
 
 
 def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str, work_dir: str) -> str | None:
-    elab_opts = "opt -full" if mode == "addsub-mux-share" else _KEEP_UNDEFINED
+    elab_opts = (
+        "opt -full"
+        if mode == "addsub-mux-share" and not _has_explicit_xz(source)
+        else None
+    )
     doc = _elaborate_json(source, top, work_dir, opts=elab_opts)
     if not doc or top not in doc.get("modules", {}):
         return None
@@ -1037,6 +1376,22 @@ def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str
         c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
         c2 = apply_sklansky_arithmetic(doc, top)
         changed = c1 or c2
+    elif mode == "abs-diff-add-share":
+        changed = apply_abs_diff_add_share(doc, top)
+    elif mode == "carry-fuse-bk":
+        changed = apply_carry_in_add_fusion(doc, top)
+    elif mode == "carry-fuse-bk-widest":
+        c1 = apply_carry_in_add_fusion(doc, top)
+        c2 = apply_brent_kung_arithmetic(doc, top, variant="widest")
+        changed = c1 or c2
+    elif mode == "carry-fuse-bk-all12":
+        c1 = apply_carry_in_add_fusion(doc, top)
+        c2 = apply_brent_kung_arithmetic(doc, top, variant="all", min_width=12)
+        changed = c1 or c2
+    elif mode == "bk-widest":
+        changed = apply_brent_kung_arithmetic(doc, top, variant="widest")
+    elif mode == "bk-all12":
+        changed = apply_brent_kung_arithmetic(doc, top, variant="all", min_width=12)
     else:
         return None
     if not changed:
@@ -1064,7 +1419,10 @@ def _generate_xsafe_abc_candidate(
     recipe_cmd: str,
     work_dir: str,
 ) -> str | None:
-    doc = _elaborate_json(source, top, work_dir, opts=_KEEP_UNDEFINED)
+    explicit_xz = _has_explicit_xz(source)
+    doc = _elaborate_json(
+        source, top, work_dir, opts=(_KEEP_UNDEFINED if explicit_xz else _DROP_UNDEFINED)
+    )
     if not doc or top not in doc.get("modules", {}):
         return None
     mod = doc["modules"][top]
@@ -1073,12 +1431,13 @@ def _generate_xsafe_abc_candidate(
     map_ys = mapped_v.replace("\\", "/")
     in_ys = os.path.join(work_dir, "input.v").replace("\\", "/")
 
-    # Only explicit X/Z taint needs the four-state isolation path.  Every
-    # untainted circuit (combinational or sequential) runs all recipes in place.
-    if not tainted:
+    # Only source-level explicit X/Z needs -keepdc plus four-state isolation.
+    # Complete two-state always blocks can otherwise get unreachable proc_mux
+    # default-x bits under -keepdc, so non-explicit sources use plain opt_expr.
+    if not explicit_xz and not tainted:
         script = (
             f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
-            f"opt_expr\nopt_clean\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
+            f"opt_expr\nopt_merge\nopt_clean\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
         )
     else:
         submod = f"{top}__core2s"
@@ -1148,6 +1507,7 @@ def _eval_and_accept(
         best_area=best["area"],
         best_depth=best["depth"],
         base_depth=base_depth,
+        base_area=base_area,
     )
     # Hard acceptance red line: a candidate may never exceed the original
     # baseline area, even on the best-so-far depth-improvement path.
@@ -1326,6 +1686,37 @@ def run_local_cross_layer(
                 )
             else:
                 _log_retained_near_seed(entry, mode)
+            if mode == "carry-fuse-bk":
+                carry_area = entry.get("area")
+                carry_depth = entry.get("depth")
+                if (
+                    carry_area is not None
+                    and carry_depth is not None
+                    and float(carry_area) < base_area
+                    and base_depth < int(carry_depth) <= base_depth + 6
+                ):
+                    # Carry fusion helped area but left a small depth overrun:
+                    # selectively retry with a low-fanout Brent-Kung prefix tree.
+                    for variant_mode, variant_label in (
+                        ("carry-fuse-bk-widest", "carry-fuse-bk-widest"),
+                        ("carry-fuse-bk-all12", "carry-fuse-bk-all12"),
+                    ):
+                        with tempfile.TemporaryDirectory(prefix=f"rtlil_{variant_mode}_") as td:
+                            vcand = _generate_arith_candidate(
+                                seed_for_mode, baseline_rtl, top, variant_mode, td
+                            )
+                        if not vcand:
+                            continue
+                        vwon, ventry = _eval_and_accept(
+                            vcand, variant_label, "local_rtlil", **common_kw
+                        )
+                        history.append(ventry)
+                        if vwon:
+                            print(
+                                f"[agent] [{state.get('case_name', top)}] Local {variant_label} WIN: "
+                                f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                                flush=True,
+                            )
 
     # Phase 4: ABC refinement (both `abc` and `full` modes).  Seeds are the
     # deduplicated [current best, original baseline] plus the optional local
@@ -1375,7 +1766,12 @@ def run_local_cross_layer(
 
 
 def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str, Any] | None:
-    """Try zero-token ABC level/balance recipes to pull a near_best candidate back under base_depth."""
+    """Pull a near_best candidate back under base_depth with zero-token rewrites.
+
+    ABC level/balance recipes are tried first; if pure gate-level rewriting
+    cannot flatten a wide carry chain, selective word-level Brent-Kung
+    replacement is used as a final fallback.
+    """
     top = state["top"]
     baseline_rtl = state["baseline_rtl"]
     baseline_path = os.path.abspath(state["baseline_path"])
@@ -1383,21 +1779,11 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
     best_area = float(state["best_area"])
     best_depth = int(state["best_depth"])
     work_dir = os.path.abspath(state["work_dir"])
+    base_area = float(state["base_area"]) if state.get("base_area") is not None else None
 
-    recipe_map = dict(XSAFE_ABC_RECIPES)
-    # Ordered by depth-recovery efficiency (fastest/most effective first).
-    target_recipes = [
-        ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
-        ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
-        ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
-        ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
-        ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
-    ]
-    for rname, rcmd in target_recipes:
-        with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:
-            cand = _generate_xsafe_abc_candidate(near_rtl, baseline_rtl, top, rname, rcmd, td)
+    def _accept_candidate(cand: str | None, rname: str) -> dict[str, Any] | None:
         if not cand:
-            continue
+            return None
         rdir = os.path.join(work_dir, f"rescue_r{state.get('round_idx', 1)}_{rname}")
         os.makedirs(rdir, exist_ok=True)
         cpath = os.path.join(rdir, "cand.v")
@@ -1405,13 +1791,18 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             fh.write(cand.rstrip() + "\n")
         syn_ok, _ = eda.quick_syntax_check(cpath)
         if not syn_ok:
-            continue
-        prof = eda.synthesize_and_profile(cpath, top, rdir, tag=rname, timeout=int(state.get("eda_timeout", 120)))
+            return None
+        prof = eda.synthesize_and_profile(
+            cpath, top, rdir, tag=rname, timeout=int(state.get("eda_timeout", 120))
+        )
         if not prof["ok"]:
-            continue
-        better, reason = eda.is_better_candidate(prof["area"], prof["depth"], best_area, best_depth, base_depth)
+            return None
+        better, reason = eda.is_better_candidate(
+            prof["area"], prof["depth"], best_area, best_depth, base_depth,
+            base_area=base_area,
+        )
         if not better:
-            continue
+            return None
         eq = eda.check_equivalence(
             gold_rtl=baseline_path,
             opt_rtl=cpath,
@@ -1425,18 +1816,43 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             enable_formal=bool(state.get("enable_formal", True)),
             formal_timeout=int(state.get("formal_timeout", 12)),
         )
-        if eq["ok"]:
-            return {
-                "rtl": cand,
-                "area": prof["area"],
-                "depth": prof["depth"],
-                "summary": prof["summary"],
-                "equiv_status": eq["status"],
-                "equiv_evidence": eq.get("evidence", ""),
-                "equiv_src": eq["tb_source"],
-                "recipe": rname,
-                "reason": reason,
-            }
+        if not eq["ok"]:
+            return None
+        return {
+            "rtl": cand,
+            "area": prof["area"],
+            "depth": prof["depth"],
+            "summary": prof["summary"],
+            "equiv_status": eq["status"],
+            "equiv_evidence": eq.get("evidence", ""),
+            "equiv_src": eq["tb_source"],
+            "recipe": rname,
+            "reason": reason,
+        }
+
+    recipe_map = dict(XSAFE_ABC_RECIPES)
+    # Ordered by depth-recovery efficiency (fastest/most effective first).
+    target_recipes = [
+        ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
+        ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
+        ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
+        ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
+        ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
+    ]
+    for rname, rcmd in target_recipes:
+        with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:
+            cand = _generate_xsafe_abc_candidate(near_rtl, baseline_rtl, top, rname, rcmd, td)
+        result = _accept_candidate(cand, rname)
+        if result:
+            return result
+    # Word-level fallback: selective Brent-Kung on the widest $add, or on all
+    # wide (>=12-bit) $add cells, after pure ABC recipes proved insufficient.
+    for mode in ("bk-widest", "bk-all12"):
+        with tempfile.TemporaryDirectory(prefix=f"rescue_{mode}_") as td:
+            cand = _generate_arith_candidate(near_rtl, baseline_rtl, top, mode, td)
+        result = _accept_candidate(cand, mode)
+        if result:
+            return result
     return None
 
 
@@ -1494,7 +1910,8 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
         if not prof["ok"]:
             continue
         better, reason = eda.is_better_candidate(
-            prof["area"], prof["depth"], cur_area, cur_depth, base_depth
+            prof["area"], prof["depth"], cur_area, cur_depth, base_depth,
+            base_area=(float(state["base_area"]) if state.get("base_area") is not None else None),
         )
         if not better:
             continue

@@ -379,11 +379,30 @@ def is_better_candidate(
     best_area: float,
     best_depth: int,
     base_depth: int,
+    base_area: float | None = None,
 ) -> tuple[bool, str]:
-    """Check whether a verified candidate beats the current best while obeying depth guardrail."""
+    """Check whether a verified candidate beats the current best while obeying depth guardrail.
+
+    When base_area is supplied, a candidate must stay strictly below the original
+    baseline area.  Once the current best is already a legal improvement, an area
+    gain that regresses depth is accepted only when its relative area drop
+    outweighs the relative depth increase with the course weight ratio
+    (0.5 area / 0.3 delay -> area_drop_pct > 0.6 * depth_inc_pct).
+    """
     if cand_depth > base_depth:
         return False, f"depth_exceeds_baseline ({cand_depth} > {base_depth})"
+    if base_area is not None and not (cand_area < base_area):
+        return False, "area_not_below_baseline"
     if cand_area < best_area - 1e-6:
+        if base_area is not None:
+            best_already_improved = not (
+                best_area >= base_area - 1e-6 and best_depth >= base_depth
+            )
+            if best_already_improved and best_depth < cand_depth <= base_depth:
+                area_drop_pct = (best_area - cand_area) / best_area if best_area > 0 else 0.0
+                depth_inc_pct = (cand_depth - best_depth) / max(1, best_depth)
+                if not (area_drop_pct > 0.6 * depth_inc_pct):
+                    return False, "depth_regression_outweighs_area_gain"
         return True, "area_improved"
     if cand_area <= best_area * 1.005 and cand_depth < best_depth:
         return True, "depth_improved"
