@@ -1,0 +1,978 @@
+{
+  "public": {
+    "case1": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case1",
+        "top": "barrel_shifter",
+        "base_area": 44.688,
+        "base_depth": 3,
+        "area": 40.964,
+        "depth": 3,
+        "area_delta_pct": -8.33,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 9.32,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "src-const-mux-spec NEW BEST (area_improved, formal-sat)"
+        ],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case1",
+        "top": "barrel_shifter",
+        "base_area": 44.688,
+        "base_depth": 3,
+        "area": 40.964,
+        "depth": 3,
+        "area_delta_pct": -8.33,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 9.59,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "src-const-mux-spec NEW BEST (area_improved, formal-sat)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case1",
+        "top": "barrel_shifter",
+        "base_area": 44.688,
+        "base_depth": 3,
+        "area": 40.964,
+        "depth": 3,
+        "area_delta_pct": -8.33,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 9.9,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "src-const-mux-spec NEW BEST (area_improved, formal-abc-sat)"
+        ],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case1",
+        "top": "barrel_shifter",
+        "base_area": 44.688,
+        "base_depth": 3,
+        "area": 40.964,
+        "depth": 3,
+        "area_delta_pct": -8.33,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 10.09,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "src-const-mux-spec NEW BEST (area_improved, formal-abc-sat)"
+        ],
+        "git_commit": "883c02b"
+      }
+    },
+    "case2": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case2",
+        "top": "fp_rounding",
+        "base_area": 88.046,
+        "base_depth": 11,
+        "area": 88.046,
+        "depth": 11,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 8.9,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case2",
+        "top": "fp_rounding",
+        "base_area": 88.046,
+        "base_depth": 11,
+        "area": 88.046,
+        "depth": 11,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 5.3,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case2",
+        "top": "fp_rounding",
+        "base_area": 88.046,
+        "base_depth": 11,
+        "area": 88.046,
+        "depth": 11,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 5.42,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case2",
+        "top": "fp_rounding",
+        "base_area": 88.046,
+        "base_depth": 11,
+        "area": 88.046,
+        "depth": 11,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 5.48,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "883c02b"
+      }
+    },
+    "case3": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case3",
+        "top": "fixed_point_subtractor",
+        "base_area": 426.132,
+        "base_depth": 32,
+        "area": 409.108,
+        "depth": 32,
+        "area_delta_pct": -4.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 22.74,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-sat)",
+          "xsafe-depth-bal-rw NEW BEST (area_improved, formal-sat)"
+        ],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case3",
+        "top": "fixed_point_subtractor",
+        "base_area": 426.132,
+        "base_depth": 32,
+        "area": 409.108,
+        "depth": 32,
+        "area_delta_pct": -4.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 10.5,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-sat)",
+          "xsafe-depth-bal-rw NEW BEST (area_improved, formal-sat)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case3",
+        "top": "fixed_point_subtractor",
+        "base_area": 426.132,
+        "base_depth": 32,
+        "area": 409.108,
+        "depth": 32,
+        "area_delta_pct": -4.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 12.81,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-depth-bal-rw NEW BEST (area_improved, formal-abc-sat)"
+        ],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case3",
+        "top": "fixed_point_subtractor",
+        "base_area": 426.132,
+        "base_depth": 32,
+        "area": 402.99,
+        "depth": 32,
+        "area_delta_pct": -5.43,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 12.08,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-simple-bal NEW BEST (area_improved, formal-abc-sat)"
+        ],
+        "git_commit": "883c02b"
+      }
+    },
+    "case4": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case4",
+        "top": "div_16bit",
+        "base_area": 794.01,
+        "base_depth": 61,
+        "area": 715.008,
+        "depth": 59,
+        "area_delta_pct": -9.95,
+        "depth_delta_pct": -3.28,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 75.55,
+        "evidence": "SIM-TB",
+        "wins": [
+          "hybrid-cmp-sub NEW BEST (area_improved, file)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, file)"
+        ],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case4",
+        "top": "div_16bit",
+        "base_area": 794.01,
+        "base_depth": 61,
+        "area": 715.008,
+        "depth": 59,
+        "area_delta_pct": -9.95,
+        "depth_delta_pct": -3.28,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 58.43,
+        "evidence": "SIM-TB",
+        "wins": [
+          "hybrid-cmp-sub NEW BEST (area_improved, file)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, file)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case4",
+        "top": "div_16bit",
+        "base_area": 794.01,
+        "base_depth": 61,
+        "area": 715.008,
+        "depth": 59,
+        "area_delta_pct": -9.95,
+        "depth_delta_pct": -3.28,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 33.72,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "hybrid-cmp-sub NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-abc-sat)"
+        ],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case4",
+        "top": "div_16bit",
+        "base_area": 794.01,
+        "base_depth": 61,
+        "area": 715.008,
+        "depth": 59,
+        "area_delta_pct": -9.95,
+        "depth_delta_pct": -3.28,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 33.98,
+        "evidence": "VERIFIED-SAT",
+        "wins": [
+          "hybrid-cmp-sub NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-abc-sat)"
+        ],
+        "git_commit": "883c02b"
+      }
+    },
+    "case5": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case5",
+        "top": "verified_accu",
+        "base_area": 76.342,
+        "base_depth": 51,
+        "area": 73.682,
+        "depth": 51,
+        "area_delta_pct": -3.48,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 11.91,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case5",
+        "top": "verified_accu",
+        "base_area": 76.342,
+        "base_depth": 51,
+        "area": 63.042,
+        "depth": 51,
+        "area_delta_pct": -17.42,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 12.05,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-level-aig__near NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-resyn2rs__near NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case5",
+        "top": "verified_accu",
+        "base_area": 76.342,
+        "base_depth": 51,
+        "area": 63.042,
+        "depth": 51,
+        "area_delta_pct": -17.42,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 11.82,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-level-aig__near NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-resyn2rs__near NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case5",
+        "top": "verified_accu",
+        "base_area": 76.342,
+        "base_depth": 51,
+        "area": 61.978,
+        "depth": 50,
+        "area_delta_pct": -18.82,
+        "depth_delta_pct": -1.96,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 11.1,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-dc2-bal-rw__near NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "883c02b"
+      }
+    },
+    "case6": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case6",
+        "top": "LIFObuffer",
+        "base_area": 111.986,
+        "base_depth": 16,
+        "area": 111.986,
+        "depth": 16,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 1.06,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case6",
+        "top": "LIFObuffer",
+        "base_area": 111.986,
+        "base_depth": 16,
+        "area": 111.986,
+        "depth": 16,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 1.19,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case6",
+        "top": "LIFObuffer",
+        "base_area": 111.986,
+        "base_depth": 16,
+        "area": 111.986,
+        "depth": 16,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 1.16,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case6",
+        "top": "LIFObuffer",
+        "base_area": 111.986,
+        "base_depth": 16,
+        "area": 111.986,
+        "depth": 16,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 1.26,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "883c02b"
+      }
+    },
+    "case7": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case7",
+        "top": "verified_adder_64bit",
+        "base_area": 485.716,
+        "base_depth": 68,
+        "area": 480.13,
+        "depth": 56,
+        "area_delta_pct": -1.15,
+        "depth_delta_pct": -17.65,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 18.16,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case7",
+        "top": "verified_adder_64bit",
+        "base_area": 485.716,
+        "base_depth": 68,
+        "area": 480.13,
+        "depth": 56,
+        "area_delta_pct": -1.15,
+        "depth_delta_pct": -17.65,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 12.66,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case7",
+        "top": "verified_adder_64bit",
+        "base_area": 485.716,
+        "base_depth": 68,
+        "area": 480.13,
+        "depth": 56,
+        "area_delta_pct": -1.15,
+        "depth_delta_pct": -17.65,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 12.44,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case7",
+        "top": "verified_adder_64bit",
+        "base_area": 485.716,
+        "base_depth": 68,
+        "area": 479.066,
+        "depth": 56,
+        "area_delta_pct": -1.37,
+        "depth_delta_pct": -17.65,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 18.99,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "883c02b"
+      }
+    },
+    "case8": {
+      "v5_core_local": {
+        "tag": "v5_core_local",
+        "case": "case8",
+        "top": "verified_radix2_div",
+        "base_area": 238.602,
+        "base_depth": 80,
+        "area": 227.962,
+        "depth": 70,
+        "area_delta_pct": -4.46,
+        "depth_delta_pct": -12.5,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 22.84,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "src-cond-negate NEW BEST (area_improved, file)",
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "9135a44"
+      },
+      "v6a_local_pub": {
+        "tag": "v6a_local_pub",
+        "case": "case8",
+        "top": "verified_radix2_div",
+        "base_area": 238.602,
+        "base_depth": 80,
+        "area": 222.376,
+        "depth": 76,
+        "area_delta_pct": -6.8,
+        "depth_delta_pct": -5.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 26.35,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "src-cond-negate NEW BEST (area_improved, file)",
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-share__baseline NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6b_local_pub": {
+        "tag": "v6b_local_pub",
+        "case": "case8",
+        "top": "verified_radix2_div",
+        "base_area": 238.602,
+        "base_depth": 80,
+        "area": 222.376,
+        "depth": 76,
+        "area_delta_pct": -6.8,
+        "depth_delta_pct": -5.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 29.07,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "src-cond-negate NEW BEST (area_improved, file)",
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-share__baseline NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "9e6977d"
+      },
+      "v6c_local_pub": {
+        "tag": "v6c_local_pub",
+        "case": "case8",
+        "top": "verified_radix2_div",
+        "base_area": 238.602,
+        "base_depth": 80,
+        "area": 227.962,
+        "depth": 70,
+        "area_delta_pct": -4.46,
+        "depth_delta_pct": -12.5,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 25.51,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "src-cond-negate NEW BEST (area_improved, file)",
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "883c02b"
+      }
+    }
+  },
+  "summaries": {
+    "v5_core_local": {
+      "n": 8,
+      "accepted": 6,
+      "avg_area_delta": -3.9212499999999997,
+      "avg_depth_delta": -4.17875,
+      "total_area_delta": -5.236585652224961,
+      "total_depth_delta": -7.453416149068323,
+      "total_tokens": 0,
+      "total_elapsed": 170.48,
+      "llm_calls": 0,
+      "S_opt_proxy": 40.58107291666667,
+      "S30_proxy": 16.30895171875,
+      "S_opt_widecap": 28.825499999999998,
+      "S30_widecap": 12.529065,
+      "S30_cohort_minmax": 12.477782241864203
+    },
+    "v6a_local_pub": {
+      "n": 8,
+      "accepted": 6,
+      "avg_area_delta": -5.95625,
+      "avg_depth_delta": -3.24125,
+      "total_area_delta": -5.952800281789366,
+      "total_depth_delta": -5.590062111801243,
+      "total_tokens": 0,
+      "total_elapsed": 136.07,
+      "llm_calls": 0,
+      "S_opt_proxy": 45.12288541666667,
+      "S30_proxy": 17.19612328125,
+      "S_opt_widecap": 29.258458333333333,
+      "S30_widecap": 12.6106725,
+      "S30_cohort_minmax": 15.37765880954747
+    },
+    "v6b_local_pub": {
+      "n": 8,
+      "accepted": 6,
+      "avg_area_delta": -5.95625,
+      "avg_depth_delta": -3.24125,
+      "total_area_delta": -5.952800281789366,
+      "total_depth_delta": -5.590062111801243,
+      "total_tokens": 0,
+      "total_elapsed": 116.34,
+      "llm_calls": 0,
+      "S_opt_proxy": 45.20509375,
+      "S30_proxy": 17.21211453125,
+      "S_opt_widecap": 29.340666666666667,
+      "S30_widecap": 12.626776249999999,
+      "S30_cohort_minmax": 15.317095336938603
+    },
+    "v6c_local_pub": {
+      "n": 8,
+      "accepted": 6,
+      "avg_area_delta": -6.045,
+      "avg_depth_delta": -4.42375,
+      "total_area_delta": -6.07021251614418,
+      "total_depth_delta": -7.763975155279502,
+      "total_tokens": 0,
+      "total_elapsed": 118.49,
+      "llm_calls": 0,
+      "S_opt_proxy": 47.25160416666667,
+      "S30_proxy": 17.6111140625,
+      "S_opt_widecap": 31.179416666666665,
+      "S30_widecap": 12.9854625,
+      "S30_cohort_minmax": 19.663547988523643
+    }
+  },
+  "focus_scores": {
+    "case5": {
+      "v5_core_local": {
+        "area": 73.682,
+        "depth": 51,
+        "accepted": 1,
+        "S_opt_proxy": 30.478,
+        "S30_proxy": 16.443209999999997,
+        "S_opt_widecap": 22.503,
+        "S30_widecap": 14.888085
+      },
+      "v6a_local_pub": {
+        "area": 63.042,
+        "depth": 51,
+        "accepted": 1,
+        "S_opt_proxy": 69.59833333333333,
+        "S30_proxy": 24.071675,
+        "S_opt_widecap": 34.115,
+        "S30_widecap": 17.152425
+      },
+      "v6b_local_pub": {
+        "area": 63.042,
+        "depth": 51,
+        "accepted": 1,
+        "S_opt_proxy": 69.606,
+        "S30_proxy": 24.073169999999998,
+        "S_opt_widecap": 34.122666666666674,
+        "S30_widecap": 17.15392
+      },
+      "v6c_local_pub": {
+        "area": 61.978,
+        "depth": 50,
+        "accepted": 1,
+        "S_opt_proxy": 76.97999999999999,
+        "S30_proxy": 25.511099999999995,
+        "S_opt_widecap": 38.25333333333333,
+        "S30_widecap": 17.9594
+      }
+    },
+    "case7": {
+      "v5_core_local": {
+        "area": 480.13,
+        "depth": 56,
+        "accepted": 1,
+        "S_opt_proxy": 52.988416666666666,
+        "S30_proxy": 20.832741249999998,
+        "S_opt_widecap": 46.827999999999996,
+        "S30_widecap": 19.631459999999997
+      },
+      "v6a_local_pub": {
+        "area": 480.13,
+        "depth": 56,
+        "accepted": 1,
+        "S_opt_proxy": 53.17175,
+        "S30_proxy": 20.86849125,
+        "S_opt_widecap": 47.01133333333333,
+        "S30_widecap": 19.66721
+      },
+      "v6b_local_pub": {
+        "area": 480.13,
+        "depth": 56,
+        "accepted": 1,
+        "S_opt_proxy": 53.17908333333334,
+        "S30_proxy": 20.86992125,
+        "S_opt_widecap": 47.01866666666666,
+        "S30_widecap": 19.66864
+      },
+      "v6c_local_pub": {
+        "area": 479.066,
+        "depth": 56,
+        "accepted": 1,
+        "S_opt_proxy": 53.648250000000004,
+        "S30_proxy": 20.96140875,
+        "S_opt_widecap": 46.983666666666664,
+        "S30_widecap": 19.661815
+      }
+    },
+    "case8": {
+      "v5_core_local": {
+        "area": 227.962,
+        "depth": 70,
+        "accepted": 1,
+        "S_opt_proxy": 63.17616666666667,
+        "S30_proxy": 22.8193525,
+        "S_opt_widecap": 41.705333333333336,
+        "S30_widecap": 18.632540000000002
+      },
+      "v6a_local_pub": {
+        "area": 222.376,
+        "depth": 76,
+        "accepted": 1,
+        "S_opt_proxy": 59.12166666666667,
+        "S30_proxy": 22.028725,
+        "S_opt_widecap": 32.288333333333334,
+        "S30_widecap": 16.796225
+      },
+      "v6b_local_pub": {
+        "area": 222.376,
+        "depth": 76,
+        "accepted": 1,
+        "S_opt_proxy": 59.031,
+        "S30_proxy": 22.011045,
+        "S_opt_widecap": 32.19766666666666,
+        "S30_widecap": 16.778544999999998
+      },
+      "v6c_local_pub": {
+        "area": 227.962,
+        "depth": 70,
+        "accepted": 1,
+        "S_opt_proxy": 63.08716666666667,
+        "S30_proxy": 22.8019975,
+        "S_opt_widecap": 41.61633333333334,
+        "S30_widecap": 18.615185
+      }
+    }
+  },
+  "hidden": {
+    "hidden_sim_01": {
+      "v6a_local_blind": {
+        "tag": "v6a_local_blind",
+        "case": "hidden_sim_01",
+        "top": "fifo_mac_ctrl",
+        "base_area": 296.058,
+        "base_depth": 71,
+        "area": 296.058,
+        "depth": 71,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 10.52,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "92bb45d"
+      },
+      "v6c_local_blind": {
+        "tag": "v6c_local_blind",
+        "case": "hidden_sim_01",
+        "top": "fifo_mac_ctrl",
+        "base_area": 296.058,
+        "base_depth": 71,
+        "area": 294.196,
+        "depth": 71,
+        "area_delta_pct": -0.63,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 22.86,
+        "evidence": "VERIFIED-INDUCT",
+        "wins": [
+          "sklansky-arith NEW BEST (area_improved, formal-equiv_induct)"
+        ],
+        "git_commit": "883c02b"
+      }
+    },
+    "hidden_sim_02": {
+      "v6a_local_blind": {
+        "tag": "v6a_local_blind",
+        "case": "hidden_sim_02",
+        "top": "iter_signed_alu",
+        "base_area": 242.592,
+        "base_depth": 86,
+        "area": 236.208,
+        "depth": 86,
+        "area_delta_pct": -2.63,
+        "depth_delta_pct": 0.0,
+        "equiv": "PASS",
+        "accepted": 1,
+        "tokens": 0,
+        "elapsed": 10.79,
+        "evidence": "BOUNDED-6+SIM-AUTO",
+        "wins": [
+          "xsafe-simple-bal NEW BEST (area_improved, auto)"
+        ],
+        "git_commit": "92bb45d"
+      },
+      "v6c_local_blind": {
+        "tag": "v6c_local_blind",
+        "case": "hidden_sim_02",
+        "top": "iter_signed_alu",
+        "base_area": 242.592,
+        "base_depth": 86,
+        "area": 242.592,
+        "depth": 86,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "equiv": "BASELINE",
+        "accepted": 0,
+        "tokens": 0,
+        "elapsed": 9.6,
+        "evidence": "BASELINE",
+        "wins": [],
+        "git_commit": "883c02b"
+      }
+    }
+  },
+  "rescue_case7_near_best": {
+    "near_area": 405.65,
+    "near_depth": 71,
+    "best_area": 480.13,
+    "best_depth": 56,
+    "base_area": 485.716,
+    "base_depth": 68,
+    "rescued": false,
+    "variants": [
+      {
+        "variant": "bk-all12",
+        "area": 405.384,
+        "depth": 71
+      },
+      {
+        "variant": "bk-widest",
+        "area": 405.384,
+        "depth": 71
+      },
+      {
+        "variant": "xsafe-abc-D1",
+        "area": 405.118,
+        "depth": 71
+      },
+      {
+        "variant": "xsafe-dc2-bal-rw",
+        "area": 403.256,
+        "depth": 74
+      },
+      {
+        "variant": "xsafe-depth-bal-rw",
+        "area": 400.33,
+        "depth": 74
+      },
+      {
+        "variant": "xsafe-level-aig",
+        "area": 402.192,
+        "depth": 74
+      },
+      {
+        "variant": "xsafe-resyn2rs",
+        "area": 401.926,
+        "depth": 74
+      }
+    ]
+  }
+}

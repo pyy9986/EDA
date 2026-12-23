@@ -4,8 +4,10 @@ equiv_agent.py —— 分层等价性验证引擎（v3：L0 结构 + L1 形式�
 
 验证层级：
   L0 结构检查：Yosys 提取顶层端口，严格校验模块名、端口名、方向与位宽一致；
-  L1 形式化快速通道（带超时保护，未决/超时自动无感回退 L2）：
-     - 纯组合电路：先跑 `equiv_make + equiv_simple`；未决则跑 `miter + sat -verify`；
+L1 形式化快速通道（带超时保护，未决/超时自动无感回退 L2）：
+     - 纯组合电路：先跑 `equiv_make + equiv_simple`（短超时）；未决则优先用
+                   `yosys-abc` 对 Miter AIGER 做 FRAIG-SAT 无界证明；
+                   ABC 不可用/未决时回退 `miter + sat -verify`；
                    若 SAT 给出反例则判定 FAIL 并输出反例摘要，杜绝仿真漏检溢出/边界 Bug。
      - 时序电路：尝试轻量 `equiv_induct`；通过则直接 PASS，否则无缝回退 L2。
   L2 增强仿真比对（Icarus Verilog + VCD）：
@@ -245,6 +247,190 @@ def _run_yosys_script(script: str, timeout: int, yosys_bin: str = YOSYS_BIN) -> 
         return False, -1, f"TIMEOUT after {timeout}s"
 
 
+def _formal_sibling_tool(yosys_bin: str, tool_name: str) -> str | None:
+    """Locate an OSS CAD Suite sibling binary next to yosys (never a new dependency)."""
+    if not yosys_bin:
+        return None
+    base = os.path.dirname(os.path.abspath(yosys_bin))
+    suffixes = (".exe", "") if os.name == "nt" else ("", ".exe")
+    for suffix in suffixes:
+        path = os.path.join(base, tool_name + suffix)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _comb_gold_may_output_x(
+    gold_rtl: str, top: str, yosys_bin: str, timeout: int = 4
+) -> bool:
+    """Conservative JSON taint check: can an explicit/implicit X/Z reach a gold output?
+
+    AIGER is strictly two-state.  Only when the elaborated gold outputs are free
+    of X/Z taint is the no-don't-care ABC miter semantically sufficient; any
+    tainted output keeps the original four-state Yosys SAT path instead.
+    """
+    with tempfile.TemporaryDirectory(prefix="equiv_xcheck_") as td:
+        gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
+        jf = os.path.join(td, "gold.json")
+        jf_ys = jf.replace("\\", "/")
+        script = (
+            f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"write_json {jf_ys}"
+        )
+        finished, rc, _ = _run_yosys_script(script, timeout=max(1, int(timeout)), yosys_bin=yosys_bin)
+        if not finished or rc != 0 or not os.path.isfile(jf):
+            return True
+        try:
+            with open(jf, encoding="utf-8") as fh_json:
+                data = json.load(fh_json)
+            mod = (data.get("modules") or {}).get(top)
+            if not mod:
+                return True
+        except Exception:
+            return True
+
+        tainted: set[int] = set()
+        changed = True
+        while changed:
+            changed = False
+            for cell in (mod.get("cells") or {}).values():
+                dirs = cell.get("port_directions") or {}
+                ins: list = []
+                outs: list[int] = []
+                for port, bits in (cell.get("connections") or {}).items():
+                    if dirs.get(port) == "output":
+                        outs.extend(b for b in bits if isinstance(b, int))
+                    else:
+                        ins.extend(bits)
+                has_xz_param = any(
+                    isinstance(v, str) and any(ch in v.lower() for ch in ("x", "z"))
+                    for v in (cell.get("parameters") or {}).values()
+                )
+                ctype = str(cell.get("type", ""))
+                has_unknown_source = ctype.startswith(("$any", "$all", "$mem"))
+                has_xz_in = any(
+                    (isinstance(b, str) and b in ("x", "z")) or (isinstance(b, int) and b in tainted)
+                    for b in ins
+                )
+                if has_xz_param or has_xz_in or has_unknown_source:
+                    for ob in outs:
+                        if ob not in tainted:
+                            tainted.add(ob)
+                            changed = True
+        for pinfo in (mod.get("ports") or {}).values():
+            if pinfo.get("direction") not in ("output", "inout"):
+                continue
+            for b in pinfo.get("bits", []):
+                if (isinstance(b, str) and b in ("x", "z")) or (isinstance(b, int) and b in tainted):
+                    return True
+        return False
+
+
+def _run_abc_comb_equiv(
+    gold_rtl: str,
+    opt_rtl: str,
+    top: str,
+    out_names: list[str],
+    env_timeout: int,
+    yosys_bin: str,
+) -> tuple[str, str, list[str]] | None:
+    """L1b-ABC: prove a two-state combinational miter UNSAT via yosys-abc FRAIG-SAT.
+
+    On an explicit SAT verdict the original Yosys `sat -verify` is called (max
+    5 s) to extract a readable input/output counterexample; even if extraction
+    times out the FAIL verdict is preserved.
+    """
+    abc_bin = _formal_sibling_tool(yosys_bin, "yosys-abc")
+    if not abc_bin:
+        return None
+    gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
+    opt_ys = os.path.abspath(opt_rtl).replace("\\", "/")
+    with tempfile.TemporaryDirectory(prefix="equiv_abc_") as td:
+        miter_aig = os.path.join(td, "miter.aig")
+        aig_ys = miter_aig.replace("\\", "/")
+        # NOTE: no `-ignore_gold_x` here.  On Yosys 0.71 it injects four-state
+        # `$eqx` cells that AIGER cannot encode safely (techmap/opt can fold the
+        # trigger to a false constant UNSAT).  This path is only invoked when
+        # _comb_gold_may_output_x() proved the gold outputs X-free; X-bearing
+        # designs keep the original four-state Yosys SAT fallback below.
+        sc_miter = (
+            f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"rename {top} gold; design -stash gd; design -reset; "
+            f"read_verilog -sv {opt_ys}; hierarchy -top {top}; proc; flatten; opt; "
+            f"rename {top} gate; design -copy-from gd -as gold gold; "
+            f"miter -equiv -flatten gold gate miter; hierarchy -top miter; "
+            f"opt; techmap; opt; abc -g aig; opt_clean; aigmap; write_aiger {aig_ys}"
+        )
+        finished, rc, _ = _run_yosys_script(
+            sc_miter, timeout=min(6, max(1, env_timeout)), yosys_bin=yosys_bin
+        )
+        if not finished or rc != 0 or not os.path.isfile(miter_aig):
+            return None
+
+        abc_cmd = f"read_aiger {aig_ys}; &get; &fraig; &put; sat -v"
+        try:
+            proc = subprocess.run(
+                [abc_bin, "-c", abc_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=tools.yosys_env(yosys_bin),
+                timeout=min(6, max(1, env_timeout)),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        abc_out = (proc.stdout or "").upper()
+        if proc.returncode == 0 and re.search(r"\bUNSATISFIABLE\b", abc_out):
+            return (
+                "PASS",
+                "formal-abc-sat",
+                [
+                    f"全部输出端口 {out_names} 已通过 yosys-abc Miter FRAIG-SAT "
+                    "数学无界等价证明（UNSATISFIABLE）。"
+                ],
+            )
+        if re.search(r"\bSATISFIABLE\b", abc_out):
+            # A real counterexample exists (this path is gated to X-free gold).
+            # Reuse the original Yosys sat proof for a readable model table.
+            sc_sat = (
+                f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; "
+                f"rename {top} gold; design -stash gold_d; design -reset; "
+                f"read_verilog -sv {opt_ys}; hierarchy -top {top}; proc; flatten; opt; "
+                f"rename {top} gate; design -copy-from gold_d -as gold gold; "
+                f"miter -equiv -flatten -ignore_gold_x -make_outputs -make_outcmp gold gate miter; "
+                f"sat -verify -set-def-inputs -prove trigger 0 -show-inputs -show-outputs miter"
+            )
+            details: list[str] = []
+            got_model, sat_rc, model_out = _run_yosys_script(
+                sc_sat, timeout=min(5, max(1, env_timeout)), yosys_bin=yosys_bin
+            )
+            if (
+                got_model
+                and sat_rc == 0
+                and "SAT proof finished - no model found: SUCCESS!" in model_out
+            ):
+                # Defensive contradiction check: the four-state Yosys prover
+                # proved equivalence (e.g. a gold-X don't-care completion).  Do
+                # not emit a false FAIL from the stricter two-state miter.
+                return (
+                    "PASS",
+                    "formal-sat",
+                    [
+                        f"全部输出端口 {out_names} 已通过 Yosys `miter + sat -verify` "
+                        "四态等价证明（ABC 二态反例经四态语义复核不成立）。"
+                    ],
+                )
+            if got_model and "SAT proof finished - model found: FAIL!" in model_out:
+                parsed = _parse_sat_counterexample(model_out, out_names)
+                if parsed and not (len(parsed) == 1 and "未能解析" in parsed[0]):
+                    details = parsed
+            if not details:
+                details = ["ABC FRAIG-SAT 发现组合反例（存在输入使 gold 与 opt 输出不等）"]
+            return "FAIL", "formal-abc-sat", details
+        return None
+
+
 def _has_explicit_unknown_constant(rtl_src: str) -> bool:
     """Detect explicit x/z/? literals or a default-x branch before 2-state BMC."""
     clean = _strip_comments(rtl_src or "")
@@ -372,6 +558,7 @@ def _run_seq_bmc(
     gold_src: str,
     timeout: int,
     yosys_bin: str,
+    smt_bmc: bool = False,
 ) -> tuple[str, str, list[str]]:
     """L1c: bounded sequential SAT after reset assertion.
 
@@ -423,6 +610,25 @@ def _run_seq_bmc(
     )
     finished, rc, out = _run_yosys_script(script, timeout=min(4, max(1, timeout)), yosys_bin=yosys_bin)
     if not finished:
+        if smt_bmc:
+            smt_result = _run_smtbmc_seq_bmc(
+                gold_rtl,
+                opt_rtl,
+                top,
+                out_names,
+                ports,
+                gold_src,
+                clock,
+                reset,
+                active_val,
+                inactive_val,
+                reset_gate,
+                bound,
+                timeout,
+                yosys_bin,
+            )
+            if smt_result is not None:
+                return smt_result
         return "INCONCLUSIVE", "formal-bmc-timeout", [
             f"L1c BMC K={bound} 达到硬超时 {min(4, max(1, timeout))}s，未发现反例；回退 L2（不记 BOUNDED）"
         ]
@@ -437,6 +643,143 @@ def _run_seq_bmc(
     ]
 
 
+def _run_smtbmc_seq_bmc(
+    gold_rtl: str,
+    opt_rtl: str,
+    top: str,
+    out_names: list[str],
+    ports: dict,
+    gold_src: str,
+    clock: str,
+    reset: str,
+    active_val: int,
+    inactive_val: int,
+    reset_gate: str,
+    bound: int,
+    timeout: int,
+    yosys_bin: str,
+) -> tuple[str, str, list[str]] | None:
+    """Optional L1c-SMTBMC backend using OSS CAD Suite yosys-smtbmc + bitwuzla.
+
+    Mirrors the native `sat -seq` setup: both machines start from all-zero
+    state, step 1 asserts the reset (and a single confirmed active-high reset
+    enable), steps 2..bound release reset.  Returns None on any setup/tool
+    failure so `_run_seq_bmc` keeps its original timeout fallback untouched.
+    """
+    smtbmc_bin = _formal_sibling_tool(yosys_bin, "yosys-smtbmc")
+    bitwuzla_bin = _formal_sibling_tool(yosys_bin, "bitwuzla")
+    if not smtbmc_bin or not bitwuzla_bin:
+        return None
+    input_ports = {n: w for n, (d, w) in ports.items() if d in ("input", "inout")}
+    if clock not in input_ports or reset not in input_ports:
+        return None
+    if reset_gate and reset_gate not in input_ports:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="equiv_smtbmc_") as td:
+        wrapper = os.path.join(td, "smt_wrapper.v")
+        smt_file = os.path.join(td, "model.smt2")
+        wrapper_ys = wrapper.replace("\\", "/")
+        smt_ys = smt_file.replace("\\", "/")
+        gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
+        opt_ys = os.path.abspath(opt_rtl).replace("\\", "/")
+
+        port_names = list(input_ports)
+        wl = [f"module equiv_smt_top({', '.join(f'in_{n}' for n in port_names)}, trigger);"]
+        for n in port_names:
+            w = input_ports[n]
+            wl.append(f"  input [{w-1}:0] in_{n};" if w > 1 else f"  input in_{n};")
+        wl.append("  output trigger;")
+        wl.append("  wire trigger_w;")
+        conns = ", ".join(f".in_{n}(in_{n})" for n in port_names) + ", .trigger(trigger_w)"
+        wl.append(f"  miter u_miter({conns});")
+        wl.append("  assign trigger = trigger_w;")
+        wl.append("  reg [7:0] step_cnt = 8'd0;")
+        wl.append(f"  always @(posedge in_{clock}) step_cnt <= step_cnt + 8'd1;")
+        wl.append("  always @* begin")
+        wl.append("    if (step_cnt == 8'd0) begin")
+        wl.append(f"      assume (in_{reset} == 1'b{active_val});")
+        if reset_gate:
+            wl.append(f"      assume (in_{reset_gate} == 1'b1);")
+        wl.append("    end else begin")
+        wl.append(f"      assume (in_{reset} == 1'b{inactive_val});")
+        wl.append("    end")
+        wl.append("    assert (!trigger_w);")
+        wl.append("  end")
+        wl.append("endmodule")
+        open(wrapper, "w", encoding="utf-8").write("\n".join(wl) + "\n")
+
+        prep = (
+            "read_verilog -sv {path}; hierarchy -top {top}; proc; flatten; opt; async2sync; "
+            "rename {top} {name};"
+        )
+        yosys_script = (
+            prep.format(path=gold_ys, top=top, name="gold") + " design -stash gold_d; design -reset; "
+            + prep.format(path=opt_ys, top=top, name="gate")
+            + " design -copy-from gold_d -as gold gold; "
+            + "miter -equiv -flatten -make_outputs -make_outcmp gold gate miter; "
+            + "hierarchy -top miter; opt_clean; "
+            + f"read_verilog -formal -sv {wrapper_ys}; hierarchy -top equiv_smt_top; proc; flatten; "
+            + "async2sync; opt; dffunmap; "
+            + "select -set ffw t:$dff %x:+[Q]; setattr -set init 0 @ffw; "
+            + f"write_smt2 -wires {smt_ys}"
+        )
+        built, build_rc, _ = _run_yosys_script(
+            yosys_script, timeout=min(5, max(1, timeout)), yosys_bin=yosys_bin
+        )
+        if not built or build_rc != 0 or not os.path.isfile(smt_file):
+            return None
+        # Safety: every `$dff` state register must be constrained to zero in the
+        # initial-state predicate, matching native `sat -seq -set-init-zero`.
+        with open(smt_file, encoding="utf-8", errors="replace") as fh_smt:
+            smt_text = fh_smt.read()
+        reg_names = re.findall(r";\s*yosys-smt2-register\s+(\S+)\s+\d+", smt_text)
+        init_match = re.search(
+            r"\(define-fun \|equiv_smt_top_i\|.*?\n\)\)?\n", smt_text, flags=re.S
+        )
+        init_text = init_match.group(0) if init_match else ""
+        if not init_match or any(f"; {name}" not in init_text for name in reg_names):
+            return None
+
+        try:
+            proc = subprocess.run(
+                [smtbmc_bin, "-s", "bitwuzla", "-t", str(bound), smt_ys],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=tools.yosys_env(yosys_bin),
+                timeout=min(5, max(1, timeout)),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode == 0 and "Status: PASSED" in out:
+            return (
+                "INCONCLUSIVE",
+                f"formal-bmc-{bound}-ok",
+                [
+                    f"L1c SMTBMC(bitwuzla) K={bound} 在复位断言→释放约束下未发现反例；"
+                    f"证据=BOUNDED-{bound}（非无界证明，继续 L2；触发原因为 Yosys 原生 sat 超时）"
+                ],
+            )
+        if "Status: FAILED" in out or "BMC failed!" in out:
+            steps = [int(m.group(1)) for m in re.finditer(r"Checking assertions in step (\d+)", out)]
+            # yosys-smtbmc step 0 == native `sat -seq` timestep 1.
+            native_step = (max(steps) + 1) if steps else "?"
+            return (
+                "FAIL",
+                f"formal-bmc-{bound}",
+                [
+                    f"L1c BMC (bitwuzla SMT) 反例: 首次失配周期 t={native_step}"
+                    f"（展开 K={bound}，trigger=1；由 Yosys 原生 sat 超时后的 SMTBMC 查得）",
+                    "该反例满足与原生 BMC 相同的 t=1 复位断言/t>=2 复位释放约束；"
+                    "对应输出见 SMTBMC 生成的断言失败报告。",
+                ],
+            )
+        return None
+
+
 def run_formal_equiv(
     gold_rtl: str,
     opt_rtl: str,
@@ -447,6 +790,7 @@ def run_formal_equiv(
     yosys_bin: str = YOSYS_BIN,
     ports: dict | None = None,
     gold_src: str = "",
+    smt_bmc: bool = False,
 ) -> tuple[str, str, list[str]]:
     """Run L1 Yosys formal check.
 
@@ -455,6 +799,16 @@ def run_formal_equiv(
     gold_ys = os.path.abspath(gold_rtl).replace("\\", "/")
     opt_ys = os.path.abspath(opt_rtl).replace("\\", "/")
     env_timeout = max(3, int(formal_timeout))
+    if not gold_src:
+        try:
+            gold_src = open(gold_rtl, encoding="utf-8", errors="replace").read()
+        except Exception:
+            gold_src = ""
+    opt_src = ""
+    try:
+        opt_src = open(opt_rtl, encoding="utf-8", errors="replace").read()
+    except Exception:
+        opt_src = ""
 
     if circuit_type == "comb":
         # L1a: Fast structural equivalence proof (equiv_simple)
@@ -466,7 +820,7 @@ def run_formal_equiv(
             f"equiv_make gold gate equiv; prep -top equiv; equiv_simple -short 10; "
             f"equiv_status -assert"
         )
-        finished, rc, out = _run_yosys_script(sc_simple, timeout=min(5, env_timeout), yosys_bin=yosys_bin)
+        finished, rc, out = _run_yosys_script(sc_simple, timeout=min(3, env_timeout), yosys_bin=yosys_bin)
         if finished and rc == 0:
             return (
                 "PASS",
@@ -474,7 +828,23 @@ def run_formal_equiv(
                 [f"全部输出端口 {out_names} 已通过 Yosys `equiv_simple` 形式化等价证明（零漏检）。"],
             )
 
-        # L1b: Full SAT equivalence check with -ignore_gold_x (handles don't-care default: x)
+        # L1b-ABC (main path): two-state FRAIG-SAT proof on a single-output AIGER miter.
+        # X/Z-tainted gold or opt designs are excluded here and keep the four-state
+        # Yosys SAT below, so no don't-care semantics are ever weakened or fabricated.
+        if (
+            not _has_explicit_unknown_constant(gold_src)
+            and not _has_explicit_unknown_constant(opt_src)
+            and not _comb_gold_may_output_x(gold_rtl, top, yosys_bin, timeout=min(4, env_timeout))
+        ):
+            abc_result = _run_abc_comb_equiv(
+                gold_rtl, opt_rtl, top, out_names, env_timeout, yosys_bin
+            )
+            if abc_result is not None:
+                return abc_result
+
+        # L1b-Yosys (fallback): Full SAT equivalence check with -ignore_gold_x
+        # (handles don't-care default: x, and is also the cross-env fallback when
+        # yosys-abc is missing or gives no definitive answer).
         sc_sat = (
             f"read_verilog -sv {gold_ys}; hierarchy -top {top}; proc; flatten; opt; "
             f"rename {top} gold; design -stash gold_d; design -reset; "
@@ -526,7 +896,8 @@ def run_formal_equiv(
             gold_src = ""
     if ports:
         bmc_verdict, bmc_src, bmc_details = _run_seq_bmc(
-            gold_rtl, opt_rtl, top, out_names, ports, gold_src, env_timeout, yosys_bin
+            gold_rtl, opt_rtl, top, out_names, ports, gold_src, env_timeout, yosys_bin,
+            smt_bmc=smt_bmc,
         )
         if bmc_verdict == "FAIL":
             return bmc_verdict, bmc_src, bmc_details
@@ -657,6 +1028,8 @@ def _canonicalize_events(ev: list) -> list:
 def compare_vcd(gold: dict, opt: dict, out_names: list):
     details = []
     ok = True
+    passed_ports: list[str] = []
+    first_diff: dict | None = None
     for name in out_names:
         ge_raw = gold.get(name)
         oe_raw = opt.get(name)
@@ -667,18 +1040,69 @@ def compare_vcd(gold: dict, opt: dict, out_names: list):
             details.append(ui.fill(ui.get("equiv.detail_missing"), name=name,
                                    g=ui.get("equiv.has") if ge else ui.get("equiv.none"),
                                    o=ui.get("equiv.has") if oe else ui.get("equiv.none")))
+            if first_diff is None:
+                first_diff = {
+                    "name": name, "prefix": 0, "total": 0, "time": "?",
+                    "g": None, "o": None, "missing": True, "events": [],
+                }
             continue
         if ge == oe:
             details.append(ui.fill(ui.get("equiv.detail_match"), name=name, n=len(ge)))
+            passed_ports.append(name)
             continue
         ok = False
-        for i in range(max(len(ge), len(oe))):
-            g = ge[i] if i < len(ge) else None
-            o = oe[i] if i < len(oe) else None
-            if g != o:
-                details.append(ui.fill(ui.get("equiv.detail_diff"), name=name,
-                                       t=g[0] if g else (o[0] if o else "?"), g=g, o=o))
-                break
+        first_idx = 0
+        while first_idx < min(len(ge), len(oe)) and ge[first_idx] == oe[first_idx]:
+            first_idx += 1
+        g_ev = ge[first_idx] if first_idx < len(ge) else None
+        o_ev = oe[first_idx] if first_idx < len(oe) else None
+        mismatch_t = g_ev[0] if g_ev is not None else (o_ev[0] if o_ev is not None else "?")
+        details.append(ui.fill(ui.get("equiv.detail_diff"), name=name,
+                               t=mismatch_t, g=g_ev, o=o_ev))
+        if first_diff is None:
+            first_diff = {
+                "name": name, "prefix": first_idx,
+                "total": max(len(ge), len(oe)), "time": mismatch_t,
+                "g": g_ev, "o": o_ev, "missing": False, "events": list(ge) + list(oe),
+            }
+    if not ok:
+        diag = [
+            f"L2 诊断摘要: 端口通过率 {len(passed_ports)}/{len(out_names)} 100%波形一致; "
+            f"一致端口: {', '.join(passed_ports) if passed_ports else '无'}"
+        ]
+        if first_diff is not None:
+            if first_diff.get("missing"):
+                diag.append(
+                    f"首失配端口 {first_diff['name']}: 端口缺失或未捕获到事件"
+                    "（首失配前连续一致 0/0 事件）"
+                )
+                features = ["端口缺失/未捕获"]
+            else:
+                prefix = int(first_diff["prefix"])
+                total = int(first_diff["total"])
+                rate = (prefix / total * 100.0) if total > 0 else 0.0
+                diag.append(
+                    f"首失配端口 {first_diff['name']}: 首失配前连续一致 {prefix}/{total} 事件 "
+                    f"({rate:.1f}% 一致); 首失配 t={first_diff['time']}"
+                )
+                features = []
+                vals = []
+                for ev in (first_diff.get("g"), first_diff.get("o")):
+                    if ev is not None:
+                        vals.append(str(ev[1]).lower())
+                if any(("x" in v or "z" in v) for v in vals):
+                    features.append("涉及 x/z 四态不匹配")
+                times = [t for t, _v in (first_diff.get("events") or []) if isinstance(t, (int, float))]
+                if prefix == 0:
+                    features.append("首事件即差异（疑似复位/初始阶段）")
+                elif times and max(times) > min(times):
+                    t0, t1 = min(times), max(times)
+                    if (first_diff["time"] - t0) <= max(1.0, 0.05 * (t1 - t0)):
+                        features.append("发生在仿真极早期/疑似复位阶段")
+                if not features:
+                    features.append("普通二态数值差异（非 x/z）")
+                diag.append("差异特征: " + "; ".join(features))
+        details = diag[:4] + details
     return ok, details
 
 
@@ -1039,6 +1463,8 @@ def main():
                     help="电路类型（默认 auto 自动探测）")
     ap.add_argument("--no-formal", action="store_true", help="跳过 L1 形式化检查，直接执行 L2 仿真")
     ap.add_argument("--formal-timeout", type=int, default=12, help="L1 形式化检查超时秒数（默认 12）")
+    ap.add_argument("--smt-bmc", action="store_true",
+                    help="可选 L1c-SMTBMC：Yosys 原生 sat 超时后尝试 smtbmc+bitwuzla（默认关闭）")
     args = ap.parse_args()
     args.outdir = os.path.abspath(args.outdir)
 
@@ -1076,11 +1502,17 @@ def main():
             formal_timeout=args.formal_timeout,
             ports=gp,
             gold_src=gold_src,
+            smt_bmc=bool(args.smt_bmc),
         )
         if verdict in ("PASS", "FAIL"):
             log(f"L1 形式化判定完成: {verdict} ({f_src})")
             if verdict == "PASS":
-                evidence = "VERIFIED-INDUCT" if f_src == "formal-equiv_induct" else "VERIFIED-SAT"
+                if f_src == "formal-equiv_induct":
+                    evidence = "VERIFIED-INDUCT"
+                elif f_src in ("formal-equiv_simple", "formal-sat", "formal-abc-sat"):
+                    evidence = "VERIFIED-SAT"
+                else:
+                    evidence = "VERIFIED-SAT"
             else:
                 evidence = "COUNTEREXAMPLE-BMC" if "bmc" in f_src else "COUNTEREXAMPLE-SAT"
             _write_report(

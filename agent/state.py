@@ -29,12 +29,15 @@ class OptState(TypedDict, total=False):
     eda_timeout: int
     mock_mode: str              # "" | "normal" | "syntax_repair" | "equiv_repair" | "degrade_rollback" | "depth_fix" | "portfolio"
     enable_portfolio: bool
+    enable_seq_portfolio: bool  # opt-in hard_seq two-way portfolio; v6_core default False
     portfolio_used: bool
     portfolio_focus: str
+    allow_bonus_round: bool     # opt-in +1 bonus round; v6_core default False
     preverified: bool
     enable_formal: bool
     formal_timeout: int
     local_mode: str             # "none" | "src" | "rtlil" | "abc" | "full"
+    deep_local: bool            # opt-in slow ABC recipe (xsafe-deepsyn); default off
     experience_db: str
     skill_mode: str             # "off" | "always" | "on_stall"
     seen_digests: list[str]
@@ -66,6 +69,7 @@ class OptState(TypedDict, total=False):
     candidate_seq_area: float
     candidate_depth: int
     candidate_summary: str
+    candidate_ltp_steps: list[str]
     candidate_equiv_evidence: str
     fail_stage: str             # "" | "extract" | "synthesis" | "equiv"
     last_error: str
@@ -92,6 +96,7 @@ class OptState(TypedDict, total=False):
     near_best_depth: int
     near_best_summary: str
     near_best_round: int
+    near_best_ltp_steps: list[str]
     depth_fix_attempts: int
 
     # ---- Trajectory & cost metrics ----

@@ -164,3 +164,68 @@ timestamp,exp_tag,git_commit,model,strategy,case,top,base_area,opt_area,area_del
 2026-12-21 23:01:02,v5_core_b_blind,b7db668,deepseek-flash,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,1,1,2955,1166,4121,31.31,r1_early_stop_local_significant
 2026-12-21 23:01:21,v5_core_b_var2,b7db668,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,65.702,-41.33,16,16,+0.00,PASS,1,2,2,4016,2515,6531,14.96,max_rounds_reached (2)
 2026-12-21 23:01:53,v5_core_b_var2,b7db668,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,296.058,+0.00,71,71,+0.00,BASELINE,0,2,2,6206,2273,8479,31.02,max_rounds_reached (2)
+2026-12-23 18:41:31,v6a_local_pub,92bb45d,local-full,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,0,0,0,0,0,9.59,local_only (full)
+2026-12-23 18:41:37,v6a_local_pub,92bb45d,local-full,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,0,0,0,0,0,5.30,local_only (full)
+2026-12-23 18:41:47,v6a_local_pub,92bb45d,local-full,langgraph_v4,case3,fixed_point_subtractor,426.132,409.108,-4.00,32,32,+0.00,PASS,1,0,0,0,0,0,10.50,local_only (full)
+2026-12-23 18:42:46,v6a_local_pub,92bb45d,local-full,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,0,0,0,0,0,58.43,local_only (full)
+2026-12-23 18:42:58,v6a_local_pub,92bb45d,local-full,langgraph_v4,case5,verified_accu,76.342,63.042,-17.42,51,51,+0.00,PASS,1,0,0,0,0,0,12.05,local_only (full)
+2026-12-23 18:42:59,v6a_local_pub,92bb45d,local-full,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,0,0,0,0,0,1.19,local_only (full)
+2026-12-23 18:43:12,v6a_local_pub,92bb45d,local-full,langgraph_v4,case7,verified_adder_64bit,485.716,480.130,-1.15,68,56,-17.65,PASS,1,0,0,0,0,0,12.66,local_only (full)
+2026-12-23 18:43:38,v6a_local_pub,92bb45d,local-full,langgraph_v4,case8,verified_radix2_div,238.602,222.376,-6.80,80,76,-5.00,PASS,1,0,0,0,0,0,26.35,local_only (full)
+2026-12-23 18:43:52,v6a_local_blind,92bb45d,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,296.058,+0.00,71,71,+0.00,BASELINE,0,0,0,0,0,0,10.52,local_only (full)
+2026-12-23 18:44:05,v6a_local_blind,92bb45d,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,0,0,0,0,0,10.79,local_only (full)
+2026-12-23 19:09:16,v6b_local_pub,9e6977d,local-full,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,0,0,0,0,0,9.90,local_only (full)
+2026-12-23 19:09:22,v6b_local_pub,9e6977d,local-full,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,0,0,0,0,0,5.42,local_only (full)
+2026-12-23 19:09:34,v6b_local_pub,9e6977d,local-full,langgraph_v4,case3,fixed_point_subtractor,426.132,409.108,-4.00,32,32,+0.00,PASS,1,0,0,0,0,0,12.81,local_only (full)
+2026-12-23 19:10:08,v6b_local_pub,9e6977d,local-full,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,0,0,0,0,0,33.72,local_only (full)
+2026-12-23 19:10:20,v6b_local_pub,9e6977d,local-full,langgraph_v4,case5,verified_accu,76.342,63.042,-17.42,51,51,+0.00,PASS,1,0,0,0,0,0,11.82,local_only (full)
+2026-12-23 19:10:21,v6b_local_pub,9e6977d,local-full,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,0,0,0,0,0,1.16,local_only (full)
+2026-12-23 19:10:34,v6b_local_pub,9e6977d,local-full,langgraph_v4,case7,verified_adder_64bit,485.716,480.130,-1.15,68,56,-17.65,PASS,1,0,0,0,0,0,12.44,local_only (full)
+2026-12-23 19:11:03,v6b_local_pub,9e6977d,local-full,langgraph_v4,case8,verified_radix2_div,238.602,222.376,-6.80,80,76,-5.00,PASS,1,0,0,0,0,0,29.07,local_only (full)
+2026-12-23 19:30:03,v6c_local_pub,883c02b,local-full,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,0,0,0,0,0,10.09,local_only (full)
+2026-12-23 19:30:09,v6c_local_pub,883c02b,local-full,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,0,0,0,0,0,5.48,local_only (full)
+2026-12-23 19:30:21,v6c_local_pub,883c02b,local-full,langgraph_v4,case3,fixed_point_subtractor,426.132,402.990,-5.43,32,32,+0.00,PASS,1,0,0,0,0,0,12.08,local_only (full)
+2026-12-23 19:30:55,v6c_local_pub,883c02b,local-full,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,0,0,0,0,0,33.98,local_only (full)
+2026-12-23 19:31:06,v6c_local_pub,883c02b,local-full,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,0,0,0,0,0,11.10,local_only (full)
+2026-12-23 19:31:07,v6c_local_pub,883c02b,local-full,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,0,0,0,0,0,1.26,local_only (full)
+2026-12-23 19:31:26,v6c_local_pub,883c02b,local-full,langgraph_v4,case7,verified_adder_64bit,485.716,479.066,-1.37,68,56,-17.65,PASS,1,0,0,0,0,0,18.99,local_only (full)
+2026-12-23 19:31:52,v6c_local_pub,883c02b,local-full,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,0,0,0,0,0,25.51,local_only (full)
+2026-12-23 19:32:21,v6c_local_blind,883c02b,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,0,0,0,0,0,22.86,local_only (full)
+2026-12-23 19:32:33,v6c_local_blind,883c02b,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,242.592,+0.00,86,86,+0.00,BASELINE,0,0,0,0,0,0,9.60,local_only (full)
+2026-12-23 19:50:34,v6d_local_blind,fdf557d,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,0,0,0,0,0,27.01,local_only (full)
+2026-12-23 19:50:47,v6d_local_blind,fdf557d,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,0,0,0,0,0,10.52,local_only (full)
+2026-12-23 19:51:03,v6d_local_case5,fdf557d,local-full,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,0,0,0,0,0,12.69,local_only (full)
+2026-12-23 20:11:42,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,1,2,4559,2730,7289,18.87,r1_early_stop_local_significant
+2026-12-23 20:11:51,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,1,1,1641,673,2314,8.98,r1_early_stop_small_comb
+2026-12-23 20:12:22,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case3,fixed_point_subtractor,426.132,379.316,-10.99,32,28,-12.50,PASS,1,2,2,4131,1188,5319,30.45,max_rounds_reached (2)
+2026-12-23 20:13:28,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,1,1,3229,1522,4751,65.64,r1_early_stop_local_significant
+2026-12-23 20:13:51,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,1,1,2190,746,2936,23.11,r1_early_stop_local_significant
+2026-12-23 20:14:21,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,2,5,8896,4387,13283,29.75,max_rounds_reached (2)
+2026-12-23 20:14:59,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case7,verified_adder_64bit,485.716,479.066,-1.37,68,56,-17.65,PASS,1,1,2,7498,700,8198,38.27,r1_early_stop_local_significant
+2026-12-23 20:15:43,v6d_full_pub,2fa7db2,deepseek-flash,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,1,1,2774,1084,3858,44.25,r1_early_stop_local_significant
+2026-12-23 20:16:50,v6d_full_blind,2fa7db2,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,2,3,9248,3852,13100,63.18,max_rounds_reached (2)
+2026-12-23 20:17:14,v6d_full_blind,2fa7db2,deepseek-flash,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,1,1,2739,937,3676,20.94,r1_early_stop_local_significant
+2026-12-23 20:17:48,v6d_var2,2fa7db2,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,98.154,-12.35,16,15,-6.25,PASS,1,2,5,8750,4198,12948,30.66,max_rounds_reached (2)
+2026-12-23 20:18:58,v6d_var2,2fa7db2,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,2,3,9256,3821,13077,65.95,max_rounds_reached (2)
+2026-12-23 20:19:42,v6d_var3,2fa7db2,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,3,6,10994,4475,15469,40.53,max_rounds_reached (2)
+2026-12-23 20:20:38,v6d_var3,2fa7db2,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,2,3,9321,3646,12967,51.62,max_rounds_reached (2)
+2026-12-23 20:43:04,v6_core_local,10b5b91,local-full,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,0,0,0,0,0,13.78,local_only (full)
+2026-12-23 20:43:13,v6_core_local,10b5b91,local-full,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,0,0,0,0,0,8.85,local_only (full)
+2026-12-23 20:43:32,v6_core_local,10b5b91,local-full,langgraph_v4,case3,fixed_point_subtractor,426.132,402.990,-5.43,32,32,+0.00,PASS,1,0,0,0,0,0,19.45,local_only (full)
+2026-12-23 20:44:12,v6_core_local,10b5b91,local-full,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,0,0,0,0,0,40.14,local_only (full)
+2026-12-23 20:44:25,v6_core_local,10b5b91,local-full,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,0,0,0,0,0,12.66,local_only (full)
+2026-12-23 20:44:27,v6_core_local,10b5b91,local-full,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,0,0,0,0,0,2.10,local_only (full)
+2026-12-23 20:44:54,v6_core_local,10b5b91,local-full,langgraph_v4,case7,verified_adder_64bit,485.716,479.066,-1.37,68,56,-17.65,PASS,1,0,0,0,0,0,27.01,local_only (full)
+2026-12-23 20:45:31,v6_core_local,10b5b91,local-full,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,0,0,0,0,0,36.35,local_only (full)
+2026-12-23 20:46:09,v6_core_local_blind,10b5b91,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,0,0,0,0,0,35.26,local_only (full)
+2026-12-23 20:46:30,v6_core_local_blind,10b5b91,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,0,0,0,0,0,17.53,local_only (full)
+2026-12-23 20:46:49,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,1,1,2400,1156,3556,15.73,r1_early_stop_local_significant
+2026-12-23 20:46:59,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,1,1,1641,668,2309,9.69,r1_early_stop_small_comb
+2026-12-23 20:47:33,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case3,fixed_point_subtractor,426.132,371.602,-12.80,32,28,-12.50,PASS,1,2,3,5467,1844,7311,34.21,max_rounds_reached (2)
+2026-12-23 20:48:21,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,1,1,3229,2013,5242,47.86,r1_early_stop_local_significant
+2026-12-23 20:48:40,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,1,1,2190,741,2931,18.28,r1_early_stop_local_significant
+2026-12-23 20:49:03,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,58.254,-47.98,16,15,-6.25,PASS,1,2,3,5271,2612,7883,23.20,max_rounds_reached (2)
+2026-12-23 20:49:57,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case7,verified_adder_64bit,485.716,479.066,-1.37,68,56,-17.65,PASS,1,2,3,12618,4903,17521,54.35,max_rounds_reached (2)
+2026-12-23 20:50:42,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,1,1,2774,1090,3864,45.13,r1_early_stop_local_significant
+2026-12-23 20:51:38,v6_core_blind,10b5b91,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,291.270,-1.62,71,71,+0.00,PASS,1,2,2,6336,2154,8490,52.86,max_rounds_reached (2)
+2026-12-23 20:52:02,v6_core_blind,10b5b91,deepseek-flash,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,1,1,2739,961,3700,20.10,r1_early_stop_local_significant

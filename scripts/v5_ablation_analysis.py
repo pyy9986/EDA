@@ -182,6 +182,21 @@ SPECS: list[tuple[str, list[str], set[str] | None]] = [
     ("v5e_off", ["v5e_skill_off"], None),
     ("v5e_always", ["v5e_skill_always"], None),
     ("v5e_stall", ["v5e_skill_stall"], None),
+    ("v6a_local_pub", ["v6a_local_pub"], None),
+    ("v6b_local_pub", ["v6b_local_pub"], None),
+    ("v6c_local_pub", ["v6c_local_pub"], None),
+    ("v6a_local_blind", ["v6a_local_blind"], None),
+    ("v6c_local_blind", ["v6c_local_blind"], None),
+    ("v6d_local_blind", ["v6d_local_blind"], None),
+    ("v6d_local_case5", ["v6d_local_case5"], {"case5"}),
+    ("v6d_full_pub", ["v6d_full_pub"], None),
+    ("v6d_full_blind", ["v6d_full_blind"], None),
+    ("v6d_var2", ["v6d_var2"], None),
+    ("v6d_var3", ["v6d_var3"], None),
+    ("v6_core_local", ["v6_core_local"], None),
+    ("v6_core_local_blind", ["v6_core_local_blind"], None),
+    ("v6_core_pub", ["v6_core_pub"], None),
+    ("v6_core_blind", ["v6_core_blind"], None),
 ]
 
 COHORTS: list[tuple[str, list[tuple[str, list[str], set[str] | None]]]] = [
@@ -203,6 +218,9 @@ COHORTS: list[tuple[str, list[tuple[str, list[str], set[str] | None]]]] = [
         ("v5_core_var3", ["v5_core_var3"], {"case6"}),
         ("v5_core_plus_b_main", ["v5_core_b_pub"], {"case6"}),
         ("v5_core_plus_b_var2", ["v5_core_b_var2"], {"case6"}),
+        ("v6d_main", ["v6d_full_pub"], {"case6"}),
+        ("v6d_var2", ["v6d_var2"], {"case6"}),
+        ("v6d_var3", ["v6d_var3"], {"case6"}),
     ]),
     ("variance_hidden1", [
         ("v4e_baseline", ["v4e_blind_compact"], {"hidden_sim_01"}),
@@ -211,6 +229,42 @@ COHORTS: list[tuple[str, list[tuple[str, list[str], set[str] | None]]]] = [
         ("v5_core_var3", ["v5_core_var3"], {"hidden_sim_01"}),
         ("v5_core_plus_b_main", ["v5_core_b_blind"], {"hidden_sim_01"}),
         ("v5_core_plus_b_var2", ["v5_core_b_var2"], {"hidden_sim_01"}),
+        ("v6d_main", ["v6d_full_blind"], {"hidden_sim_01"}),
+        ("v6d_var2", ["v6d_var2"], {"hidden_sim_01"}),
+        ("v6d_var3", ["v6d_var3"], {"hidden_sim_01"}),
+    ]),
+    ("v6_public_core_local", [
+        ("v5_core_local", ["v5_core_local"], None),
+        ("v6a_local_pub", ["v6a_local_pub"], None),
+        ("v6b_local_pub", ["v6b_local_pub"], None),
+        ("v6c_local_pub", ["v6c_local_pub"], None),
+    ]),
+    ("v6_blind_local", [
+        ("v5_core_blind", ["v5_core_blind"], None),
+        ("v6a_local_blind", ["v6a_local_blind"], None),
+        ("v6c_local_blind", ["v6c_local_blind"], None),
+    ]),
+    ("v6_final_public", [
+        ("v4e_hybrid_compact", ["v4e_hybrid_compact"], None),
+        ("v5_core_pub", ["v5_core_pub"], None),
+        ("v6d_full_pub", ["v6d_full_pub"], None),
+    ]),
+    ("v6_final_blind", [
+        ("v4e_blind_compact", ["v4e_blind_compact"], None),
+        ("v5_core_blind", ["v5_core_blind"], None),
+        ("v6d_full_blind", ["v6d_full_blind"], None),
+    ]),
+    ("v6_core_public", [
+        ("v4e_hybrid_compact", ["v4e_hybrid_compact"], None),
+        ("v5_core_pub", ["v5_core_pub"], None),
+        ("v6d_full_pub", ["v6d_full_pub"], None),
+        ("v6_core_pub", ["v6_core_pub"], None),
+    ]),
+    ("v6_core_blind", [
+        ("v4e_blind_compact", ["v4e_blind_compact"], None),
+        ("v5_core_blind", ["v5_core_blind"], None),
+        ("v6d_full_blind", ["v6d_full_blind"], None),
+        ("v6_core_blind", ["v6_core_blind"], None),
     ]),
 ]
 

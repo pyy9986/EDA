@@ -1,0 +1,274 @@
+{
+  "public": [
+    {
+      "case": "case1",
+      "v6a_local_pub": {
+        "area": 40.964,
+        "depth": 3,
+        "area_delta_pct": -8.33,
+        "depth_delta_pct": 0.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-SAT",
+        "elapsed_sec": 9.59,
+        "total_tokens": 0,
+        "wins": [
+          "src-const-mux-spec NEW BEST (area_improved, formal-sat)"
+        ]
+      },
+      "v6b_local_pub": {
+        "area": 40.964,
+        "depth": 3,
+        "area_delta_pct": -8.33,
+        "depth_delta_pct": 0.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-SAT",
+        "elapsed_sec": 9.9,
+        "total_tokens": 0,
+        "wins": [
+          "src-const-mux-spec NEW BEST (area_improved, formal-abc-sat)"
+        ]
+      }
+    },
+    {
+      "case": "case2",
+      "v6a_local_pub": {
+        "area": 88.046,
+        "depth": 11,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "accepted": 0,
+        "equiv": "BASELINE",
+        "evidence": "BASELINE",
+        "elapsed_sec": 5.3,
+        "total_tokens": 0,
+        "wins": []
+      },
+      "v6b_local_pub": {
+        "area": 88.046,
+        "depth": 11,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "accepted": 0,
+        "equiv": "BASELINE",
+        "evidence": "BASELINE",
+        "elapsed_sec": 5.42,
+        "total_tokens": 0,
+        "wins": []
+      }
+    },
+    {
+      "case": "case3",
+      "v6a_local_pub": {
+        "area": 409.108,
+        "depth": 32,
+        "area_delta_pct": -4.0,
+        "depth_delta_pct": 0.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-SAT",
+        "elapsed_sec": 10.5,
+        "total_tokens": 0,
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-sat)",
+          "xsafe-depth-bal-rw NEW BEST (area_improved, formal-sat)"
+        ]
+      },
+      "v6b_local_pub": {
+        "area": 409.108,
+        "depth": 32,
+        "area_delta_pct": -4.0,
+        "depth_delta_pct": 0.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-SAT",
+        "elapsed_sec": 12.81,
+        "total_tokens": 0,
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-depth-bal-rw NEW BEST (area_improved, formal-abc-sat)"
+        ]
+      }
+    },
+    {
+      "case": "case4",
+      "v6a_local_pub": {
+        "area": 715.008,
+        "depth": 59,
+        "area_delta_pct": -9.95,
+        "depth_delta_pct": -3.28,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "SIM-TB",
+        "elapsed_sec": 58.43,
+        "total_tokens": 0,
+        "wins": [
+          "hybrid-cmp-sub NEW BEST (area_improved, file)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, file)"
+        ]
+      },
+      "v6b_local_pub": {
+        "area": 715.008,
+        "depth": 59,
+        "area_delta_pct": -9.95,
+        "depth_delta_pct": -3.28,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-SAT",
+        "elapsed_sec": 33.72,
+        "total_tokens": 0,
+        "wins": [
+          "hybrid-cmp-sub NEW BEST (area_improved, formal-abc-sat)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-abc-sat)"
+        ]
+      }
+    },
+    {
+      "case": "case5",
+      "v6a_local_pub": {
+        "area": 63.042,
+        "depth": 51,
+        "area_delta_pct": -17.42,
+        "depth_delta_pct": 0.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-INDUCT",
+        "elapsed_sec": 12.05,
+        "total_tokens": 0,
+        "wins": [
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-level-aig__near NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-resyn2rs__near NEW BEST (area_improved, formal-equiv_induct)"
+        ]
+      },
+      "v6b_local_pub": {
+        "area": 63.042,
+        "depth": 51,
+        "area_delta_pct": -17.42,
+        "depth_delta_pct": 0.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-INDUCT",
+        "elapsed_sec": 11.82,
+        "total_tokens": 0,
+        "wins": [
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-level-aig__near NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-resyn2rs__near NEW BEST (area_improved, formal-equiv_induct)"
+        ]
+      }
+    },
+    {
+      "case": "case6",
+      "v6a_local_pub": {
+        "area": 111.986,
+        "depth": 16,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "accepted": 0,
+        "equiv": "BASELINE",
+        "evidence": "BASELINE",
+        "elapsed_sec": 1.19,
+        "total_tokens": 0,
+        "wins": []
+      },
+      "v6b_local_pub": {
+        "area": 111.986,
+        "depth": 16,
+        "area_delta_pct": 0.0,
+        "depth_delta_pct": 0.0,
+        "accepted": 0,
+        "equiv": "BASELINE",
+        "evidence": "BASELINE",
+        "elapsed_sec": 1.16,
+        "total_tokens": 0,
+        "wins": []
+      }
+    },
+    {
+      "case": "case7",
+      "v6a_local_pub": {
+        "area": 480.13,
+        "depth": 56,
+        "area_delta_pct": -1.15,
+        "depth_delta_pct": -17.65,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-INDUCT",
+        "elapsed_sec": 12.66,
+        "total_tokens": 0,
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-equiv_induct)"
+        ]
+      },
+      "v6b_local_pub": {
+        "area": 480.13,
+        "depth": 56,
+        "area_delta_pct": -1.15,
+        "depth_delta_pct": -17.65,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-INDUCT",
+        "elapsed_sec": 12.44,
+        "total_tokens": 0,
+        "wins": [
+          "xsafe-level-aig NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-dc2-bal-rw NEW BEST (area_improved, formal-equiv_induct)"
+        ]
+      }
+    },
+    {
+      "case": "case8",
+      "v6a_local_pub": {
+        "area": 222.376,
+        "depth": 76,
+        "area_delta_pct": -6.8,
+        "depth_delta_pct": -5.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-INDUCT",
+        "elapsed_sec": 26.35,
+        "total_tokens": 0,
+        "wins": [
+          "src-cond-negate NEW BEST (area_improved, file)",
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-share__baseline NEW BEST (area_improved, formal-equiv_induct)"
+        ]
+      },
+      "v6b_local_pub": {
+        "area": 222.376,
+        "depth": 76,
+        "area_delta_pct": -6.8,
+        "depth_delta_pct": -5.0,
+        "accepted": 1,
+        "equiv": "PASS",
+        "evidence": "VERIFIED-INDUCT",
+        "elapsed_sec": 29.07,
+        "total_tokens": 0,
+        "wins": [
+          "src-cond-negate NEW BEST (area_improved, file)",
+          "xsafe-share NEW BEST (area_improved, formal-equiv_induct)",
+          "xsafe-share__baseline NEW BEST (area_improved, formal-equiv_induct)"
+        ]
+      }
+    }
+  ],
+  "totals": {
+    "v6a_local_pub": {
+      "time_sec": 136.07,
+      "accepted": 6,
+      "tokens": 0
+    },
+    "v6b_local_pub": {
+      "time_sec": 116.34,
+      "accepted": 6,
+      "tokens": 0
+    },
+    "time_saved_sec": 19.73,
+    "time_saved_pct": 14.5
+  }
+}

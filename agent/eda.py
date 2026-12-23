@@ -253,6 +253,7 @@ def check_equivalence(
     circuit_type: str = "auto",
     enable_formal: bool = True,
     formal_timeout: int = 12,
+    smt_bmc: bool = False,
 ) -> dict[str, Any]:
     """Run layered equiv_agent.py (L0/L1/L2) and return structured status + summary."""
     os.makedirs(equiv_dir, exist_ok=True)
@@ -288,6 +289,8 @@ def check_equivalence(
     ]
     if not enable_formal:
         cmd.append("--no-formal")
+    if smt_bmc:
+        cmd.append("--smt-bmc")
     effective_mode = equiv_tb_mode
     if equiv_tb_mode == "file" and tb_file and os.path.isfile(tb_file):
         cmd.extend(["--tb-file", os.path.abspath(tb_file)])
@@ -332,7 +335,7 @@ def check_equivalence(
     m_ev = re.search(r"验证证据(?:等级)?\**\s*[：:]\s*\**\s*([^\s*]+)", log_text)
     evidence = m_ev.group(1) if m_ev else ""
     if not evidence:
-        if tb_source in ("formal-equiv_simple", "formal-sat"):
+        if tb_source in ("formal-equiv_simple", "formal-sat", "formal-abc-sat"):
             evidence = "VERIFIED-SAT"
         elif tb_source == "formal-equiv_induct":
             evidence = "VERIFIED-INDUCT"
@@ -376,11 +379,30 @@ def is_better_candidate(
     best_area: float,
     best_depth: int,
     base_depth: int,
+    base_area: float | None = None,
 ) -> tuple[bool, str]:
-    """Check whether a verified candidate beats the current best while obeying depth guardrail."""
+    """Check whether a verified candidate beats the current best while obeying depth guardrail.
+
+    When base_area is supplied, a candidate must stay strictly below the original
+    baseline area.  Once the current best is already a legal improvement, an area
+    gain that regresses depth is accepted only when its relative area drop
+    outweighs the relative depth increase with the course weight ratio
+    (0.5 area / 0.3 delay -> area_drop_pct > 0.6 * depth_inc_pct).
+    """
     if cand_depth > base_depth:
         return False, f"depth_exceeds_baseline ({cand_depth} > {base_depth})"
+    if base_area is not None and not (cand_area < base_area):
+        return False, "area_not_below_baseline"
     if cand_area < best_area - 1e-6:
+        if base_area is not None:
+            best_already_improved = not (
+                best_area >= base_area - 1e-6 and best_depth >= base_depth
+            )
+            if best_already_improved and best_depth < cand_depth <= base_depth:
+                area_drop_pct = (best_area - cand_area) / best_area if best_area > 0 else 0.0
+                depth_inc_pct = (cand_depth - best_depth) / max(1, best_depth)
+                if not (area_drop_pct > 0.6 * depth_inc_pct):
+                    return False, "depth_regression_outweighs_area_gain"
         return True, "area_improved"
     if cand_area <= best_area * 1.005 and cand_depth < best_depth:
         return True, "depth_improved"
@@ -434,17 +456,34 @@ def quick_syntax_check(rtl_file: str, timeout: int = 15) -> tuple[bool, str]:
     return True, ""
 
 
-def summarize_error_note(stage: str, err: str, max_chars: int = 160) -> str:
+def summarize_error_note(stage: str, err: str, max_chars: int = 240) -> str:
     """Extract the highest-signal 1-2 lines from synthesis/equivalence failures."""
     lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
     if not lines:
         return stage or "error"
     if stage == "equiv":
+        priority = [
+            ln for ln in lines
+            if re.match(r"^(?:L2 诊断摘要|首失配端口|差异特征)", ln)
+        ]
+        concrete = [
+            ln for ln in lines
+            if re.search(r"首次差异|反例输入|SAT反例|BMC 反例|gold=|opt=|trigger", ln, re.I)
+        ]
         hits = [
             ln for ln in lines
-            if re.search(r"首次差异|反例|Counterexample|缺失|FAIL|ERROR|trigger", ln, re.I)
+            if re.search(
+                r"L2 诊断|端口通过率|首失配|差异特征|首次差异|反例|Counterexample|缺失|FAIL|ERROR|trigger",
+                ln, re.I,
+            )
         ]
-        picked = hits[:2] if hits else lines[:2]
+        picked: list[str] = []
+        for group in (priority, concrete, hits):
+            for ln in group:
+                if ln not in picked:
+                    picked.append(ln)
+        if not picked:
+            picked = lines[:2]
         text = " | ".join(picked)
     elif stage == "synthesis":
         hits = [ln for ln in lines if re.search(r"\bERROR\b|syntax error|Parser error|Failed", ln, re.I)]
