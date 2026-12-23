@@ -95,6 +95,32 @@ Agent 会自动执行：
 
 ---
 
+## v6_core 优化流水线（`run_agent.py`）
+
+当前 `main` 集成经证据拆件的 **`v6_core`** 终版：0-Token 本地跨层引擎打底（二态无污点直通、假污点消除、RTLIL 词级算术 v2、默认关闭 `xsafe-deepsyn`），叠加 `0.5:0.3` PPA 权重护栏、`yosys-abc` L1b FRAIG-SAT 组合无界证明（gold/opt 显式 `'x` 双守卫）、L2 分档 VCD 诊断与 `depth_fix` 关键路径提示。公开 8 例实测接受 7/8（平均面积 -12.96%、平均深度 -6.77%、总 Token 50,617、耗时 248.45s），自建无 TB 盲测 2/2；完整验收证据见 `experiments/v6_core/acceptance_report.md` 与 `experiments/v6_core/scoring_three_views.json`。
+
+```bash
+# 0-Token 本地复核（不调用真实模型；按需加 --no-csv）
+python run_agent.py --all-cases --max-rounds 0 --local-mode full --exp-tag repro_v6_core_local
+
+# 真实 API 复现（必须显式锁定模型，并使用新标签，避免污染正式台账）
+python run_agent.py --all-cases --model deepseek-flash --exp-tag repro_v6_core_pub
+python run_agent.py --baseline test/hidden_sim_01_fifo_mac.v --case-name hidden_sim_01 --equiv-tb auto --model deepseek-flash --exp-tag repro_v6_core_blind
+```
+
+可选消融开关（**均默认关闭**；复现 `v6_core` 主结果时不要添加）：
+
+| 开关 | 所属入口 | 作用 |
+| :--- | :--- | :--- |
+| `--deep-local` | `run_agent.py` | 启用慢速 `xsafe-deepsyn` ABC 配方（默认关闭） |
+| `--seq-portfolio` | `run_agent.py` | 启用 v6d-B2 时序 `hard_seq` 两路 Portfolio（默认关闭；组合 C/D 轻量 Portfolio 仍默认开启） |
+| `--bonus-round` | `run_agent.py` | 启用 v6d-B2 动态 +1 奖励轮（默认关闭） |
+| `--smt-bmc` | `equiv_agent.py` CLI | 启用可选 L1c-SMTBMC（bitwuzla，默认关闭） |
+
+`llm_agent.py`（`run_demo.py` 默认入口）已同步 `enable_seq_portfolio=False`、`allow_bonus_round=False`。正式带 API 的运行前请确认 `.env` 凭据与 `--model deepseek-flash`；0-Token 回归可用 `python scripts/test_agent_mock.py`、`python scripts/test_equiv_v3.py`。
+
+---
+
 ## 接入自定义模型
 
 demo 默认通过 `claude` CLI 驱动。若想换用任意 OpenAI 兼容模型（DeepSeek、Qwen、本地 Ollama 等），仅需两步：
