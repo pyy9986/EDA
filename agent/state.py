@@ -67,6 +67,7 @@ class OptState(TypedDict, total=False):
     candidate_seq_area: float
     candidate_depth: int
     candidate_summary: str
+    candidate_ltp_steps: list[str]
     candidate_equiv_evidence: str
     fail_stage: str             # "" | "extract" | "synthesis" | "equiv"
     last_error: str
@@ -93,6 +94,7 @@ class OptState(TypedDict, total=False):
     near_best_depth: int
     near_best_summary: str
     near_best_round: int
+    near_best_ltp_steps: list[str]
     depth_fix_attempts: int
 
     # ---- Trajectory & cost metrics ----

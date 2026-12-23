@@ -804,6 +804,11 @@ def run_formal_equiv(
             gold_src = open(gold_rtl, encoding="utf-8", errors="replace").read()
         except Exception:
             gold_src = ""
+    opt_src = ""
+    try:
+        opt_src = open(opt_rtl, encoding="utf-8", errors="replace").read()
+    except Exception:
+        opt_src = ""
 
     if circuit_type == "comb":
         # L1a: Fast structural equivalence proof (equiv_simple)
@@ -824,10 +829,12 @@ def run_formal_equiv(
             )
 
         # L1b-ABC (main path): two-state FRAIG-SAT proof on a single-output AIGER miter.
-        # X/Z-tainted gold designs are excluded here and keep the four-state Yosys
-        # SAT below, so no don't-care semantics are ever weakened or fabricated.
-        if not _has_explicit_unknown_constant(gold_src) and not _comb_gold_may_output_x(
-            gold_rtl, top, yosys_bin, timeout=min(4, env_timeout)
+        # X/Z-tainted gold or opt designs are excluded here and keep the four-state
+        # Yosys SAT below, so no don't-care semantics are ever weakened or fabricated.
+        if (
+            not _has_explicit_unknown_constant(gold_src)
+            and not _has_explicit_unknown_constant(opt_src)
+            and not _comb_gold_may_output_x(gold_rtl, top, yosys_bin, timeout=min(4, env_timeout))
         ):
             abc_result = _run_abc_comb_equiv(
                 gold_rtl, opt_rtl, top, out_names, env_timeout, yosys_bin
@@ -1021,6 +1028,8 @@ def _canonicalize_events(ev: list) -> list:
 def compare_vcd(gold: dict, opt: dict, out_names: list):
     details = []
     ok = True
+    passed_ports: list[str] = []
+    first_diff: dict | None = None
     for name in out_names:
         ge_raw = gold.get(name)
         oe_raw = opt.get(name)
@@ -1031,18 +1040,69 @@ def compare_vcd(gold: dict, opt: dict, out_names: list):
             details.append(ui.fill(ui.get("equiv.detail_missing"), name=name,
                                    g=ui.get("equiv.has") if ge else ui.get("equiv.none"),
                                    o=ui.get("equiv.has") if oe else ui.get("equiv.none")))
+            if first_diff is None:
+                first_diff = {
+                    "name": name, "prefix": 0, "total": 0, "time": "?",
+                    "g": None, "o": None, "missing": True, "events": [],
+                }
             continue
         if ge == oe:
             details.append(ui.fill(ui.get("equiv.detail_match"), name=name, n=len(ge)))
+            passed_ports.append(name)
             continue
         ok = False
-        for i in range(max(len(ge), len(oe))):
-            g = ge[i] if i < len(ge) else None
-            o = oe[i] if i < len(oe) else None
-            if g != o:
-                details.append(ui.fill(ui.get("equiv.detail_diff"), name=name,
-                                       t=g[0] if g else (o[0] if o else "?"), g=g, o=o))
-                break
+        first_idx = 0
+        while first_idx < min(len(ge), len(oe)) and ge[first_idx] == oe[first_idx]:
+            first_idx += 1
+        g_ev = ge[first_idx] if first_idx < len(ge) else None
+        o_ev = oe[first_idx] if first_idx < len(oe) else None
+        mismatch_t = g_ev[0] if g_ev is not None else (o_ev[0] if o_ev is not None else "?")
+        details.append(ui.fill(ui.get("equiv.detail_diff"), name=name,
+                               t=mismatch_t, g=g_ev, o=o_ev))
+        if first_diff is None:
+            first_diff = {
+                "name": name, "prefix": first_idx,
+                "total": max(len(ge), len(oe)), "time": mismatch_t,
+                "g": g_ev, "o": o_ev, "missing": False, "events": list(ge) + list(oe),
+            }
+    if not ok:
+        diag = [
+            f"L2 诊断摘要: 端口通过率 {len(passed_ports)}/{len(out_names)} 100%波形一致; "
+            f"一致端口: {', '.join(passed_ports) if passed_ports else '无'}"
+        ]
+        if first_diff is not None:
+            if first_diff.get("missing"):
+                diag.append(
+                    f"首失配端口 {first_diff['name']}: 端口缺失或未捕获到事件"
+                    "（首失配前连续一致 0/0 事件）"
+                )
+                features = ["端口缺失/未捕获"]
+            else:
+                prefix = int(first_diff["prefix"])
+                total = int(first_diff["total"])
+                rate = (prefix / total * 100.0) if total > 0 else 0.0
+                diag.append(
+                    f"首失配端口 {first_diff['name']}: 首失配前连续一致 {prefix}/{total} 事件 "
+                    f"({rate:.1f}% 一致); 首失配 t={first_diff['time']}"
+                )
+                features = []
+                vals = []
+                for ev in (first_diff.get("g"), first_diff.get("o")):
+                    if ev is not None:
+                        vals.append(str(ev[1]).lower())
+                if any(("x" in v or "z" in v) for v in vals):
+                    features.append("涉及 x/z 四态不匹配")
+                times = [t for t, _v in (first_diff.get("events") or []) if isinstance(t, (int, float))]
+                if prefix == 0:
+                    features.append("首事件即差异（疑似复位/初始阶段）")
+                elif times and max(times) > min(times):
+                    t0, t1 = min(times), max(times)
+                    if (first_diff["time"] - t0) <= max(1.0, 0.05 * (t1 - t0)):
+                        features.append("发生在仿真极早期/疑似复位阶段")
+                if not features:
+                    features.append("普通二态数值差异（非 x/z）")
+                diag.append("差异特征: " + "; ".join(features))
+        details = diag[:4] + details
     return ok, details
 
 

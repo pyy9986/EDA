@@ -188,6 +188,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "best_area": best_area,
         "best_depth": best_depth,
         "best_summary": best_summary,
+        "candidate_ltp_steps": [],
         "best_round": best_round,
         "best_equiv": best_equiv,
         "best_equiv_evidence": best_equiv_evidence,
@@ -200,6 +201,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "near_best_depth": 0,
         "near_best_summary": "",
         "near_best_round": 0,
+        "near_best_ltp_steps": [],
         "depth_fix_attempts": 0,
         "portfolio_used": False,
         "portfolio_focus": "",
@@ -244,6 +246,12 @@ def _should_trigger_portfolio(state: OptState) -> bool:
         and bool(tags & {"C", "D"})
         and local_gain < 0.02
     )
+    hard_seq = (
+        state.get("circuit_type") == "seq"
+        and bool(tags & {"E"})
+        and local_gain < 0.02
+        and int(state.get("total_tokens", 0)) < int(max_tokens * 0.60)
+    )
     # ARES-style escalation: a cheap local pass, then at most one bounded
     # two-branch portfolio only for low-gain wide combinational arithmetic.
     if light_arith and mode == "init":
@@ -256,7 +264,31 @@ def _should_trigger_portfolio(state: OptState) -> bool:
         and float(state.get("stall_score", 0.0)) >= 2.0
     ):
         return True
+    # Low-gain complex sequential circuits: spend one bounded orthogonal
+    # two-branch portfolio instead of relying on a single high-variance sample.
+    if hard_seq and mode == "init":
+        return True
+    if (
+        hard_seq
+        and mode == "refine"
+        and not state.get("accepted")
+        and not state.get("near_best_rtl")
+        and float(state.get("stall_score", 0.0)) >= 2.0
+    ):
+        return True
     return False
+
+
+def _portfolio_branches(circuit_type: str) -> list[tuple[str, str, str]]:
+    if circuit_type == "seq":
+        return [
+            ("A", "seq_ctrl_flatten", "portfolio_A"),
+            ("B", "seq_datapath_balance", "portfolio_B"),
+        ]
+    return [
+        ("A", "area_share", "portfolio_A"),
+        ("B", "arch_balance", "portfolio_B"),
+    ]
 
 
 def _portfolio_rank(item: dict[str, Any], base_depth: int) -> tuple[int, float, int]:
@@ -294,10 +326,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     base_depth = int(state.get("base_depth", 0))
     base_area = float(state.get("base_area", 0.0))
 
-    branches = [
-        ("A", "area_share", "portfolio_A"),
-        ("B", "arch_balance", "portfolio_B"),
-    ]
+    branches = _portfolio_branches(str(state.get("circuit_type", "comb")))
     results: list[dict[str, Any]] = []
     add_p = 0
     add_c = 0
@@ -579,6 +608,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             "equiv_src": eq["tb_source"],
             "equiv_evidence": eq.get("evidence", ""),
             "tokens": btok,
+            "ltp_steps": prof.get("ltp_steps", []),
         })
 
     # Choose best branch; record loser(s) in history so token accounting stays exact
@@ -635,6 +665,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         out["candidate_depth"] = int(winner["depth"])
     if winner["summary"]:
         out["candidate_summary"] = winner["summary"]
+    out["candidate_ltp_steps"] = winner.get("ltp_steps", [])
     if winner["fail_stage"] == "llm_error" and add_calls == 0:
         out["stop_reason"] = f"llm_error: {winner['error'][:120]}"
     return out
@@ -956,6 +987,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
         "candidate_seq_area": prof["seq_area"],
         "candidate_depth": prof["depth"],
         "candidate_summary": prof["summary"],
+        "candidate_ltp_steps": prof.get("ltp_steps", []),
         "equiv_status": eq["status"],
         "equiv_log_path": eq["log_path"],
         "equiv_tb_source": eq["tb_source"],
@@ -972,7 +1004,7 @@ def route_after_verify(state: OptState) -> Literal["optimize", "evaluate", "repo
     return "evaluate"
 
 
-def evaluate_node(state: OptState) -> dict[str, Any]:
+def evaluate_node(state: OptState, allow_bonus_round: bool = True) -> dict[str, Any]:
     """Node 4: Update Best-so-far, record trajectory, and decide next round or stop."""
     case_name = state.get("case_name", state.get("top", ""))
     r_idx = int(state.get("round_idx", 1))
@@ -999,6 +1031,8 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     near_best_depth = int(state.get("near_best_depth", 0))
     near_best_summary = state.get("near_best_summary", "")
     near_best_round = int(state.get("near_best_round", 0))
+    near_best_ltp_steps = list(state.get("near_best_ltp_steps") or [])
+    candidate_ltp_steps = list(state.get("candidate_ltp_steps") or [])
     depth_fix_attempts = int(state.get("depth_fix_attempts", 0))
     near_best_updated = False
     strategy = state.get("strategy", "langgraph_v2")
@@ -1078,6 +1112,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                 near_best_depth = 0
                 near_best_summary = ""
                 near_best_round = 0
+                near_best_ltp_steps = []
             db_p = state.get("experience_db", "")
             if db_p and prompts.should_use_experience(state):
                 da = ((best_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
@@ -1112,6 +1147,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                     near_best_depth = cand_depth
                     near_best_summary = state["candidate_summary"]
                     near_best_round = r_idx
+                    near_best_ltp_steps = list(candidate_ltp_steps)
                     near_best_updated = True
                     note = (
                         f"面积已降 {pct:+.1f}% 但 ltp={cand_depth}>{base_depth}，"
@@ -1138,6 +1174,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
                             compact_best_rtl = ""
                             near_best_updated = False
                             near_best_rtl = ""
+                            near_best_ltp_steps = []
                             note = (
                                 f"POST-ABC救活 {rescued['recipe']}! "
                                 f"area={best_area:.3f}, ltp={best_depth}<={base_depth} ({rescued['equiv_src']})"
@@ -1238,8 +1275,33 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
             f"local_area_gain={base_area_gain * 100:.2f}%, stall={stall_score:.2f}"
         )
 
+    # One bounded bonus round for a high-quality un-rescued near_best or a
+    # recoverable zero-gain miss. Never extends past max_rounds + 1.
+    bonus_round = False
+    bonus_near = False
+    if (
+        allow_bonus_round
+        and r_idx == max_rounds
+        and total_tokens < int(max_tokens * 0.55)
+        and not r1_stop_reason
+    ):
+        quality_near = (
+            bool(near_best_rtl)
+            and near_best_area <= best_area * 0.97
+            and depth_fix_attempts < 2
+        )
+        recoverable = (not accepted) and last_status in ("EQUIV_FAIL", "PRESCREEN_SKIP")
+        if quality_near or recoverable:
+            bonus_round = True
+            bonus_near = quality_near
+            _log(
+                f"[{case_name}] Bonus round enabled "
+                f"(quality_near={quality_near}, recoverable={recoverable}, "
+                f"tokens={total_tokens}<{int(max_tokens * 0.55)})"
+            )
+
     # Avoid early-stopping immediately after discovering a promising near-best candidate
-    can_depth_fix = near_best_updated and depth_fix_attempts < 2
+    can_depth_fix = (near_best_updated or bonus_near) and depth_fix_attempts < 2
     if can_depth_fix and streak >= patience:
         streak = max(0, patience - 1)
 
@@ -1249,7 +1311,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
     elif r1_stop_reason:
         stop_reason = r1_stop_reason
     elif r_idx >= max_rounds:
-        stop_reason = f"max_rounds_reached ({max_rounds})"
+        stop_reason = "" if bonus_round else f"max_rounds_reached ({max_rounds})"
     elif streak >= patience:
         stop_reason = f"early_stop_no_improve ({streak})"
 
@@ -1270,6 +1332,7 @@ def evaluate_node(state: OptState) -> dict[str, Any]:
         "near_best_depth": near_best_depth,
         "near_best_summary": near_best_summary,
         "near_best_round": near_best_round,
+        "near_best_ltp_steps": near_best_ltp_steps,
         "depth_fix_attempts": depth_fix_attempts,
         "history": history,
         "stop_reason": stop_reason,

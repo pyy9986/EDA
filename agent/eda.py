@@ -456,17 +456,29 @@ def quick_syntax_check(rtl_file: str, timeout: int = 15) -> tuple[bool, str]:
     return True, ""
 
 
-def summarize_error_note(stage: str, err: str, max_chars: int = 160) -> str:
+def summarize_error_note(stage: str, err: str, max_chars: int = 240) -> str:
     """Extract the highest-signal 1-2 lines from synthesis/equivalence failures."""
     lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
     if not lines:
         return stage or "error"
     if stage == "equiv":
+        priority = [
+            ln for ln in lines
+            if re.match(r"^(?:L2 诊断摘要|首失配端口|差异特征)", ln)
+        ]
         hits = [
             ln for ln in lines
-            if re.search(r"首次差异|反例|Counterexample|缺失|FAIL|ERROR|trigger", ln, re.I)
+            if re.search(
+                r"L2 诊断|端口通过率|首失配|差异特征|首次差异|反例|Counterexample|缺失|FAIL|ERROR|trigger",
+                ln, re.I,
+            )
         ]
-        picked = hits[:2] if hits else lines[:2]
+        picked: list[str] = []
+        for ln in priority + hits:
+            if ln not in picked:
+                picked.append(ln)
+        if not picked:
+            picked = lines[:2]
         text = " | ".join(picked)
     elif stage == "synthesis":
         hits = [ln for ln in lines if re.search(r"\bERROR\b|syntax error|Parser error|Failed", ln, re.I)]

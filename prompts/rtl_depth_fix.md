@@ -14,6 +14,8 @@
 {{NEAR_SUMMARY}}
 - **基线参考**：area={{BASE_AREA}} µm², **ltp={{BASE_DEPTH}}**
 {{BASE_SUMMARY}}
+- **自动提取的关键长链定位（仅 depth_fix）**：
+{{CRITICAL_PATH_HINT}}
 
 ## 定向压深度建议
 {{OPTIMIZATION_HINTS}}

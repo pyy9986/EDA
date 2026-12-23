@@ -26,7 +26,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from agent import classifier, eda, experience, graph, llm_client, local_opt  # noqa: E402
+from agent import classifier, eda, experience, graph, llm_client, local_opt, prompts  # noqa: E402
 from agent.state import OptState  # noqa: E402
 
 
@@ -502,6 +502,113 @@ def test_scenarios() -> None:
             assert rule_eq["status"] == "PASS", f"{rule_mode} equivalence failed: {rule_eq}"
             print(f"  - {rule_mode}: candidate generated, equivalence {rule_eq['status']} ({rule_eq['evidence']})")
         print("[PASS] v6c RTLIL arith v2: carry-in add fusion + Brent-Kung + abs-diff share")
+
+        # v6d sequential portfolio routing and generic directives.
+        seq_state = {
+            "enable_portfolio": True, "portfolio_used": False, "action_mode": "init",
+            "max_total_tokens": 30000, "total_tokens": 0, "base_area": 100.0,
+            "best_area": 100.0, "circuit_type": "seq", "archetype_tags": ["E"],
+        }
+        assert graph._should_trigger_portfolio(seq_state)
+        assert graph._should_trigger_portfolio(dict(seq_state, archetype_tags=["B", "E"]))
+        assert not graph._should_trigger_portfolio(dict(seq_state, best_area=97.0))
+        assert not graph._should_trigger_portfolio(dict(seq_state, total_tokens=18000))
+        assert not graph._should_trigger_portfolio(dict(seq_state, portfolio_used=True))
+        assert not graph._should_trigger_portfolio(dict(seq_state, archetype_tags=["B"]))
+        assert graph._should_trigger_portfolio(
+            dict(seq_state, action_mode="refine", accepted=False, stall_score=2.0)
+        )
+        assert not graph._should_trigger_portfolio(
+            dict(seq_state, action_mode="refine", accepted=False, stall_score=1.0)
+        )
+        assert graph._portfolio_branches("seq") == [
+            ("A", "seq_ctrl_flatten", "portfolio_A"),
+            ("B", "seq_datapath_balance", "portfolio_B"),
+        ]
+        assert graph._portfolio_branches("comb") == [
+            ("A", "area_share", "portfolio_A"),
+            ("B", "arch_balance", "portfolio_B"),
+        ]
+        seq_prompt = prompts.build_init_prompt(
+            dict(seq_state, top="demo_seq", archetype_summary="seq",
+                 baseline_metrics="", baseline_rtl="module demo_seq; endmodule\n",
+                 portfolio_focus="seq_ctrl_flatten")
+        )
+        assert "组合次态块" in seq_prompt and "单次译码" in seq_prompt
+        seq_prompt_b = prompts.build_init_prompt(
+            dict(seq_state, top="demo_seq", archetype_summary="seq",
+                 baseline_metrics="", baseline_rtl="module demo_seq; endmodule\n",
+                 portfolio_focus="seq_datapath_balance")
+        )
+        assert "互斥分支/周期" in seq_prompt_b and "迟到控制信号" in seq_prompt_b
+        print("[PASS] v6d seq portfolio: hard_seq routing + orthogonal directives")
+
+        # v6d dynamic +1 bonus round bounds.
+        bonus = dict(early_state)
+        bonus.update({
+            "round_idx": 2, "max_rounds": 2, "total_tokens": 1000,
+            "max_total_tokens": 30000,
+            "history": [{
+                "round": 2, "repair": 0, "mode": "init", "status": "PRESCREEN_SKIP",
+                "area": 90.0, "depth": 11, "tokens": 500, "note": "prescreen",
+            }],
+            "near_best_rtl": "module nb; endmodule\n", "near_best_area": 90.0,
+            "near_best_depth": 11, "near_best_summary": "", "near_best_round": 1,
+            "accepted": False, "best_area": 100.0, "best_depth": 10,
+            "base_area": 100.0, "base_depth": 10, "depth_fix_attempts": 0,
+            "candidate_ok": False, "fail_stage": "prescreen", "last_error": "x",
+            "equiv_status": "SKIP",
+        })
+        upd_bonus = graph.evaluate_node(bonus)
+        assert upd_bonus["stop_reason"] == "" and upd_bonus["round_idx"] == 3
+        assert upd_bonus["action_mode"] == "depth_fix"
+        assert upd_bonus["depth_fix_attempts"] == 1
+        assert not graph.evaluate_node(bonus, allow_bonus_round=False)["stop_reason"] == ""
+        hard_cap = dict(bonus, round_idx=3)
+        assert graph.evaluate_node(hard_cap)["stop_reason"].startswith("max_rounds_reached")
+        tight = dict(bonus, total_tokens=16500)
+        assert graph.evaluate_node(tight)["stop_reason"].startswith("max_rounds_reached")
+        recover = dict(bonus, near_best_rtl="", near_best_area=0.0, near_best_depth=0)
+        recover["history"] = [dict(bonus["history"][0], status="EQUIV_FAIL")]
+        upd_recover = graph.evaluate_node(recover)
+        assert upd_recover["stop_reason"] == "" and upd_recover["round_idx"] == 3
+        assert upd_recover["action_mode"] == "refine"
+        dead = dict(recover)
+        dead["history"] = [dict(bonus["history"][0], status="SYNTH_FAIL")]
+        assert graph.evaluate_node(dead)["stop_reason"].startswith("max_rounds_reached")
+        print("[PASS] v6d bonus round: quality near_best / recoverable miss gated to max_rounds+1")
+
+        # v6d depth_fix-only minimal critical-path hint.
+        steps = [
+            "0: \\a [1]",
+            "1: $abc$12$new_n3 (via $abc$12$blif$12$1)",
+            "2: /tmp/gen.v:157$add$3 (via $abc$12$blif$12$2)",
+            "3: \\q [0] (via $auto$ff.cc:337:slice$9)",
+        ]
+        hint = prompts._format_critical_path_hint(steps)
+        assert len(hint.splitlines()) <= 3
+        assert "\\a [1]" in hint and "\\q [0]" in hint and "gen.v:157" in hint
+        anon_hint = prompts._format_critical_path_hint([
+            "0: \\a [1]", "1: $abc$9$new_n1 (via $abc$9$blif$9$1)", "2: \\q [0]",
+        ])
+        assert len(anon_hint.splitlines()) <= 3 and "匿名" in anon_hint
+        hint_state = dict(
+            early_state, top="demo_seq", circuit_type="seq", base_area=100.0,
+            base_depth=10, near_best_area=90.0, near_best_depth=12,
+            near_best_summary="s", base_summary="b", archetype_summary="seq",
+            baseline_rtl="module demo_seq(input clk, output reg q); endmodule\n",
+            best_rtl="module demo_seq(input clk, output reg q); endmodule\n",
+            near_best_rtl="module demo_seq(input clk, output reg q); endmodule\n",
+            near_best_ltp_steps=steps, history=[], archetype_tags=["E"],
+        )
+        depth_prompt = prompts.build_depth_fix_prompt(hint_state)
+        assert "自动提取的关键长链定位" in depth_prompt
+        assert "\\a [1]" in depth_prompt and "gen.v:157" in depth_prompt
+        init_prompt = prompts.build_init_prompt(hint_state)
+        refine_prompt = prompts.build_refine_prompt(hint_state)
+        assert "自动提取的关键长链定位" not in init_prompt and "gen.v:157" not in init_prompt
+        assert "自动提取的关键长链定位" not in refine_prompt and "gen.v:157" not in refine_prompt
+        print("[PASS] v6d depth_fix hint: <=3 lines, only injected in depth_fix prompt")
         print("[PASS] v4_local_opt_and_patch: 反硬编码 + SEARCH/REPLACE + 0-Token 跨层优化全通过！")
 
     print("\n========================================================")

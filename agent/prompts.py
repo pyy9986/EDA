@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -102,6 +103,19 @@ PORTFOLIO_DIRECTIVES: dict[str, str] = {
         "- 重点执行：用 `{1'b0,a,cin} + {1'b0,b,cin}` 取 `[W+1:1]` 实现单加法器进位融合、"
         "解耦迟到控制信号到进位链末级、平衡多路选择/归约树或保留极简层级子模块。\n"
         "- 在显著压缩或保持 `ltp` 的前提下同步降低组合门面积。"
+    ),
+    "seq_ctrl_flatten": (
+        "\n\n### 本时序分支主攻方向：控制扁平化与单次译码（优先极小面积）\n"
+        "- 将时钟块内多分支阻塞赋值 `=` 展开为“组合次态块 + 非阻塞寄存器更新”，"
+        "把重复状态/满空/指针判断合并为基于次态的一次译码。\n"
+        "- 严格保持未复位寄存器与显式 `'x` 语义，端口、位宽与功能完全不变；"
+        "在满足 `ltp <= 基线` 的前提下压缩面积。"
+    ),
+    "seq_datapath_balance": (
+        "\n\n### 本时序分支主攻方向：数据通路平衡与跨周期资源共享（优先低延时+紧凑面积）\n"
+        "- 在互斥分支/周期之间共享宽位加减、取反与比较运算器，用操作数门控替代宽位加载选择器；"
+        "把迟到控制信号从长进位链中解耦，严守 `ltp <= 基线`。\n"
+        "- 保持全部寄存器更新时序、复位行为与显式 `'x` 语义不变。"
     ),
 }
 
@@ -213,10 +227,15 @@ def build_init_prompt(state: dict[str, Any]) -> str:
 def build_repair_prompt(state: dict[str, Any]) -> str:
     tpl = _load_template("rtl_repair.md")
     failed_rtl = state.get("candidate_rtl") or state.get("last_raw_response", "")[:1500]
+    error_summary = state.get("last_error", "(no error details)")
+    if state.get("fail_stage") == "equiv":
+        from agent import eda as _eda
+
+        error_summary = _eda.summarize_error_note("equiv", error_summary)
     replacements = {
         "{{TOP}}": state.get("top", ""),
         "{{FAIL_STAGE}}": state.get("fail_stage", "unknown"),
-        "{{ERROR_SUMMARY}}": state.get("last_error", "(no error details)"),
+        "{{ERROR_SUMMARY}}": error_summary,
         "{{BASELINE_RTL}}": state.get("baseline_rtl", ""),
         "{{FAILED_RTL}}": failed_rtl,
     }
@@ -250,6 +269,32 @@ def build_refine_prompt(state: dict[str, Any]) -> str:
     return tpl
 
 
+def _format_critical_path_hint(ltp_steps: list[str] | None) -> str:
+    """Return at most 3 readable lines describing the near_best critical chain."""
+    steps = [str(s) for s in (ltp_steps or []) if str(s).strip()]
+    if not steps:
+        return "（无可用 ltp 明细，请依据上方摘要定位长链）"
+
+    def _signal(step: str) -> str:
+        text = re.sub(r"^\s*\d+\s*:\s*", "", step).strip()
+        return re.split(r"\s+\(via\s+", text, maxsplit=1)[0].strip() or text
+
+    start = _signal(steps[0])
+    end = _signal(steps[-1])
+    locs: list[str] = []
+    for step in steps:
+        for m in re.finditer(r"([A-Za-z0-9_./\\-]+\.(?:v|sv)):(\d+)", step):
+            loc = f"{os.path.basename(m.group(1))}:{m.group(2)}"
+            if loc not in locs:
+                locs.append(loc)
+    lines = [f"- 长链起点: {start}", f"- 长链终点: {end}"]
+    if locs:
+        lines.append("- 关键源码行提示: " + ", ".join(locs[:3]))
+    else:
+        lines.append("- 中间节点为匿名 $abc$ 单元，仅保留起止端口/寄存器")
+    return "\n".join(lines[:3])
+
+
 def build_depth_fix_prompt(state: dict[str, Any]) -> str:
     tpl = _load_template("rtl_depth_fix.md")
     ctype = state.get("circuit_type", "comb")
@@ -271,6 +316,7 @@ def build_depth_fix_prompt(state: dict[str, Any]) -> str:
         "{{DEPTH_EXCESS}}": str(excess),
         "{{NEAR_SUMMARY}}": state.get("near_best_summary") or state.get("base_summary", ""),
         "{{BASE_SUMMARY}}": state.get("base_summary", ""),
+        "{{CRITICAL_PATH_HINT}}": _format_critical_path_hint(state.get("near_best_ltp_steps")),
         "{{OPTIMIZATION_HINTS}}": format_tactical_hints(state),
         "{{HISTORY_SUMMARY}}": format_history_summary(
             state.get("history", []),

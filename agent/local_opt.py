@@ -1450,9 +1450,21 @@ def _generate_xsafe_abc_candidate(
     # Complete two-state always blocks can otherwise get unreachable proc_mux
     # default-x bits under -keepdc, so non-explicit sources use plain opt_expr.
     if not explicit_xz and not tainted:
+        # The simple-gates recipe is sensitive to opt_merge on some iterative
+        # sequential circuits (it can add +2 ltp); keep its historical pre-pass
+        # there, while combinational circuits keep the opt_merge normalization.
+        has_seq_cells = any(
+            SEQ_CELL_RE.fullmatch(str(c.get("type", "")))
+            for c in mod.get("cells", {}).values()
+        )
+        prepass = (
+            "opt_expr\nopt_clean"
+            if recipe_name == "xsafe-simple-bal" and has_seq_cells
+            else "opt_expr\nopt_merge\nopt_clean"
+        )
         script = (
             f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
-            f"opt_expr\nopt_merge\nopt_clean\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
+            f"{prepass}\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
         )
     else:
         submod = f"{top}__core2s"

@@ -40,7 +40,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from agent import eda, local_opt  # noqa: E402
+from agent import eda, local_opt, prompts  # noqa: E402
 import equiv_agent  # noqa: E402
 
 
@@ -422,6 +422,60 @@ endmodule
             )
         else:
             print("  [SKIP] yosys-smtbmc/bitwuzla 缺失，可选 SMTBMC 后端按设计跳过")
+
+        print("\n=== [H 组] v6d 防御性收口（opt 显式 'x 回落四态 + 分档 VCD 诊断） ===")
+        ox_gold_src = "module optx_probe(input a, output y); assign y = 1'b0; endmodule\n"
+        ox_opt_src = (
+            "module optx_probe(input a, output y); "
+            "assign y = a ? 1'b0 : 1'bx; endmodule\n"
+        )
+        assert equiv_agent._has_explicit_unknown_constant(ox_opt_src)
+        ox_gold = _write(os.path.join(td, "optx", "gold.v"), ox_gold_src)
+        ox_opt = _write(os.path.join(td, "optx", "opt.v"), ox_opt_src)
+        r_ox = _run_eq(ox_gold, ox_opt, "optx_probe", os.path.join(td, "optx", "eq"), "comb", True)
+        assert r_ox["status"] == "FAIL", f"opt explicit-x design must fail four-state SAT: {r_ox}"
+        assert r_ox["tb_source"] == "formal-sat", (
+            f"opt explicit-x must fall back to four-state Yosys SAT, got {r_ox['tb_source']}"
+        )
+        print(
+            f"  [PASS] opt with explicit 1'bx: fallback {r_ox['tb_source']} -> FAIL "
+            "(AIGER two-state folding bypassed)"
+        )
+
+        vcd_gold = {
+            "ok": [(0, "0"), (10, "1"), (20, "0")],
+            "bad": [(0, "0"), (10, "1"), (20, "0")],
+        }
+        vcd_opt = {
+            "ok": [(0, "0"), (10, "1"), (20, "0")],
+            "bad": [(0, "0"), (10, "1"), (20, "x")],
+        }
+        vcd_ok, vcd_details = equiv_agent.compare_vcd(vcd_gold, vcd_opt, ["ok", "bad"])
+        assert not vcd_ok
+        vcd_text = "\n".join(vcd_details)
+        assert "端口通过率 1/2" in vcd_text and "ok" in vcd_text, vcd_details
+        assert "首失配端口 bad" in vcd_text and "2/3" in vcd_text, vcd_details
+        assert "x/z" in vcd_text, vcd_details
+        diag_lines = [
+            ln for ln in vcd_details
+            if ln.startswith(("L2 诊断摘要", "首失配端口", "差异特征"))
+        ]
+        assert 2 <= len(diag_lines) <= 4, diag_lines
+        vcd_note = eda.summarize_error_note("equiv", vcd_text)
+        assert "端口通过率" in vcd_note and "首失配" in vcd_note and "x/z" in vcd_note, vcd_note
+        repair_prompt = prompts.build_repair_prompt({
+            "top": "optx_probe", "fail_stage": "equiv", "last_error": vcd_note,
+            "baseline_rtl": ox_gold_src, "candidate_rtl": ox_opt_src,
+        })
+        assert "端口通过率" in repair_prompt and "首失配" in repair_prompt and "x/z" in repair_prompt
+        early_gold = {"p": [(0, "0"), (10, "0")]}
+        early_opt = {"p": [(0, "1"), (10, "1")]}
+        early_ok, early_details = equiv_agent.compare_vcd(early_gold, early_opt, ["p"])
+        assert not early_ok and "首事件即差异" in "\n".join(early_details), early_details
+        print(
+            "  [PASS] VCD tiered diagnostics: port pass-rate + first-mismatch prefix/rate + "
+            "x/z & early/reset feature blocks retained in repair prompt"
+        )
 
     print("\n========================================================")
     print("全部 v3 分层等价验证自检通过（含 BMC 新负样本与 v5_core 隐患修复；零误杀、零假 PASS）！")
