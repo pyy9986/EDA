@@ -1325,8 +1325,6 @@ def _local_seed_key(rtl: str) -> str:
 
 
 def _elaborate_json(source: str, top: str, work_dir: str, opts: str | None = None) -> dict[str, Any] | None:
-    if opts is None:
-        opts = _KEEP_UNDEFINED if _has_explicit_xz(source) else _DROP_UNDEFINED
     os.makedirs(work_dir, exist_ok=True)
     in_v = os.path.join(work_dir, "input.v")
     with open(in_v, "w", encoding="utf-8") as fh:
@@ -1334,17 +1332,36 @@ def _elaborate_json(source: str, top: str, work_dir: str, opts: str | None = Non
     in_ys = in_v.replace("\\", "/")
     ir_json = os.path.join(work_dir, "ir.json")
     ir_ys = ir_json.replace("\\", "/")
-    script = (
-        f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
-        f"memory_map\n{opts}\nwrite_json {ir_ys}"
-    )
-    ok, _ = _run_yosys(script, work_dir, name="elab", timeout=45)
-    if not ok or not os.path.isfile(ir_json):
+
+    def _run_with(opts_script: str) -> dict[str, Any] | None:
+        script = (
+            f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
+            f"memory_map\n{opts_script}\nwrite_json {ir_ys}"
+        )
+        ok, _ = _run_yosys(script, work_dir, name="elab", timeout=45)
+        if not ok or not os.path.isfile(ir_json):
+            return None
+        try:
+            return json.load(open(ir_json, encoding="utf-8"))
+        except Exception:
+            return None
+
+    if opts is not None:
+        return _run_with(opts)
+    if _has_explicit_xz(source):
+        return _run_with(_KEEP_UNDEFINED)
+    # First keep the historical netlist for pure two-state sources with no
+    # spurious taint; only re-elaborate without -keepdc when a complete
+    # two-state always block falsely introduced proc_mux default-x bits.
+    keep_doc = _run_with(_KEEP_UNDEFINED)
+    if keep_doc is None:
         return None
-    try:
-        return json.load(open(ir_json, encoding="utf-8"))
-    except Exception:
-        return None
+    mod = (keep_doc.get("modules") or {}).get(top)
+    if mod is not None and _tainted_bits(mod):
+        drop_doc = _run_with(_DROP_UNDEFINED)
+        if drop_doc is not None:
+            return drop_doc
+    return keep_doc
 
 
 def _has_single_cmp_sub_pair(source: str, top: str, work_dir: str) -> bool:
@@ -1420,9 +1437,7 @@ def _generate_xsafe_abc_candidate(
     work_dir: str,
 ) -> str | None:
     explicit_xz = _has_explicit_xz(source)
-    doc = _elaborate_json(
-        source, top, work_dir, opts=(_KEEP_UNDEFINED if explicit_xz else _DROP_UNDEFINED)
-    )
+    doc = _elaborate_json(source, top, work_dir)
     if not doc or top not in doc.get("modules", {}):
         return None
     mod = doc["modules"][top]
