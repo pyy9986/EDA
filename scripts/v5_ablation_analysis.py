@@ -193,6 +193,10 @@ SPECS: list[tuple[str, list[str], set[str] | None]] = [
     ("v6d_full_blind", ["v6d_full_blind"], None),
     ("v6d_var2", ["v6d_var2"], None),
     ("v6d_var3", ["v6d_var3"], None),
+    ("v6_core_local", ["v6_core_local"], None),
+    ("v6_core_local_blind", ["v6_core_local_blind"], None),
+    ("v6_core_pub", ["v6_core_pub"], None),
+    ("v6_core_blind", ["v6_core_blind"], None),
 ]
 
 COHORTS: list[tuple[str, list[tuple[str, list[str], set[str] | None]]]] = [
@@ -249,6 +253,18 @@ COHORTS: list[tuple[str, list[tuple[str, list[str], set[str] | None]]]] = [
         ("v4e_blind_compact", ["v4e_blind_compact"], None),
         ("v5_core_blind", ["v5_core_blind"], None),
         ("v6d_full_blind", ["v6d_full_blind"], None),
+    ]),
+    ("v6_core_public", [
+        ("v4e_hybrid_compact", ["v4e_hybrid_compact"], None),
+        ("v5_core_pub", ["v5_core_pub"], None),
+        ("v6d_full_pub", ["v6d_full_pub"], None),
+        ("v6_core_pub", ["v6_core_pub"], None),
+    ]),
+    ("v6_core_blind", [
+        ("v4e_blind_compact", ["v4e_blind_compact"], None),
+        ("v5_core_blind", ["v5_core_blind"], None),
+        ("v6d_full_blind", ["v6d_full_blind"], None),
+        ("v6_core_blind", ["v6_core_blind"], None),
     ]),
 ]
 

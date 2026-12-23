@@ -209,3 +209,23 @@ timestamp,exp_tag,git_commit,model,strategy,case,top,base_area,opt_area,area_del
 2026-12-23 20:18:58,v6d_var2,2fa7db2,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,2,3,9256,3821,13077,65.95,max_rounds_reached (2)
 2026-12-23 20:19:42,v6d_var3,2fa7db2,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,3,6,10994,4475,15469,40.53,max_rounds_reached (2)
 2026-12-23 20:20:38,v6d_var3,2fa7db2,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,2,3,9321,3646,12967,51.62,max_rounds_reached (2)
+2026-12-23 20:43:04,v6_core_local,10b5b91,local-full,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,0,0,0,0,0,13.78,local_only (full)
+2026-12-23 20:43:13,v6_core_local,10b5b91,local-full,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,0,0,0,0,0,8.85,local_only (full)
+2026-12-23 20:43:32,v6_core_local,10b5b91,local-full,langgraph_v4,case3,fixed_point_subtractor,426.132,402.990,-5.43,32,32,+0.00,PASS,1,0,0,0,0,0,19.45,local_only (full)
+2026-12-23 20:44:12,v6_core_local,10b5b91,local-full,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,0,0,0,0,0,40.14,local_only (full)
+2026-12-23 20:44:25,v6_core_local,10b5b91,local-full,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,0,0,0,0,0,12.66,local_only (full)
+2026-12-23 20:44:27,v6_core_local,10b5b91,local-full,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,0,0,0,0,0,2.10,local_only (full)
+2026-12-23 20:44:54,v6_core_local,10b5b91,local-full,langgraph_v4,case7,verified_adder_64bit,485.716,479.066,-1.37,68,56,-17.65,PASS,1,0,0,0,0,0,27.01,local_only (full)
+2026-12-23 20:45:31,v6_core_local,10b5b91,local-full,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,0,0,0,0,0,36.35,local_only (full)
+2026-12-23 20:46:09,v6_core_local_blind,10b5b91,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,0,0,0,0,0,35.26,local_only (full)
+2026-12-23 20:46:30,v6_core_local_blind,10b5b91,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,0,0,0,0,0,17.53,local_only (full)
+2026-12-23 20:46:49,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,1,1,2400,1156,3556,15.73,r1_early_stop_local_significant
+2026-12-23 20:46:59,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,1,1,1641,668,2309,9.69,r1_early_stop_small_comb
+2026-12-23 20:47:33,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case3,fixed_point_subtractor,426.132,371.602,-12.80,32,28,-12.50,PASS,1,2,3,5467,1844,7311,34.21,max_rounds_reached (2)
+2026-12-23 20:48:21,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,1,1,3229,2013,5242,47.86,r1_early_stop_local_significant
+2026-12-23 20:48:40,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,1,1,2190,741,2931,18.28,r1_early_stop_local_significant
+2026-12-23 20:49:03,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,58.254,-47.98,16,15,-6.25,PASS,1,2,3,5271,2612,7883,23.20,max_rounds_reached (2)
+2026-12-23 20:49:57,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case7,verified_adder_64bit,485.716,479.066,-1.37,68,56,-17.65,PASS,1,2,3,12618,4903,17521,54.35,max_rounds_reached (2)
+2026-12-23 20:50:42,v6_core_pub,10b5b91,deepseek-flash,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,1,1,2774,1090,3864,45.13,r1_early_stop_local_significant
+2026-12-23 20:51:38,v6_core_blind,10b5b91,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,291.270,-1.62,71,71,+0.00,PASS,1,2,2,6336,2154,8490,52.86,max_rounds_reached (2)
+2026-12-23 20:52:02,v6_core_blind,10b5b91,deepseek-flash,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,1,1,2739,961,3700,20.10,r1_early_stop_local_significant
