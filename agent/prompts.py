@@ -231,7 +231,7 @@ def build_repair_prompt(state: dict[str, Any]) -> str:
     if state.get("fail_stage") == "equiv":
         from agent import eda as _eda
 
-        error_summary = _eda.summarize_error_note("equiv", error_summary)
+        error_summary = _eda.summarize_error_note("equiv", error_summary, max_chars=700)
     replacements = {
         "{{TOP}}": state.get("top", ""),
         "{{FAIL_STAGE}}": state.get("fail_stage", "unknown"),

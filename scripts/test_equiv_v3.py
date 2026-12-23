@@ -463,11 +463,16 @@ endmodule
         assert 2 <= len(diag_lines) <= 4, diag_lines
         vcd_note = eda.summarize_error_note("equiv", vcd_text)
         assert "端口通过率" in vcd_note and "首失配" in vcd_note and "x/z" in vcd_note, vcd_note
+        vcd_note700 = eda.summarize_error_note("equiv", vcd_text, max_chars=700)
+        assert "L2 诊断摘要" in vcd_note700 and "首次差异" in vcd_note700 and "gold=" in vcd_note700, vcd_note700
         repair_prompt = prompts.build_repair_prompt({
-            "top": "optx_probe", "fail_stage": "equiv", "last_error": vcd_note,
+            "top": "optx_probe", "fail_stage": "equiv", "last_error": vcd_text,
             "baseline_rtl": ox_gold_src, "candidate_rtl": ox_opt_src,
         })
         assert "端口通过率" in repair_prompt and "首失配" in repair_prompt and "x/z" in repair_prompt
+        assert "L2 诊断摘要" in repair_prompt and "首次差异" in repair_prompt and "gold=" in repair_prompt
+        sat_note700 = eda.summarize_error_note("equiv", r_c3_sat["summary"], max_chars=700)
+        assert "反例输入" in sat_note700 and "gold=" in sat_note700, sat_note700
         early_gold = {"p": [(0, "0"), (10, "0")]}
         early_opt = {"p": [(0, "1"), (10, "1")]}
         early_ok, early_details = equiv_agent.compare_vcd(early_gold, early_opt, ["p"])

@@ -466,6 +466,10 @@ def summarize_error_note(stage: str, err: str, max_chars: int = 240) -> str:
             ln for ln in lines
             if re.match(r"^(?:L2 诊断摘要|首失配端口|差异特征)", ln)
         ]
+        concrete = [
+            ln for ln in lines
+            if re.search(r"首次差异|反例输入|SAT反例|BMC 反例|gold=|opt=|trigger", ln, re.I)
+        ]
         hits = [
             ln for ln in lines
             if re.search(
@@ -474,9 +478,10 @@ def summarize_error_note(stage: str, err: str, max_chars: int = 240) -> str:
             )
         ]
         picked: list[str] = []
-        for ln in priority + hits:
-            if ln not in picked:
-                picked.append(ln)
+        for group in (priority, concrete, hits):
+            for ln in group:
+                if ln not in picked:
+                    picked.append(ln)
         if not picked:
             picked = lines[:2]
         text = " | ".join(picked)
