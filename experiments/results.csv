@@ -164,3 +164,13 @@ timestamp,exp_tag,git_commit,model,strategy,case,top,base_area,opt_area,area_del
 2026-12-21 23:01:02,v5_core_b_blind,b7db668,deepseek-flash,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,1,1,2955,1166,4121,31.31,r1_early_stop_local_significant
 2026-12-21 23:01:21,v5_core_b_var2,b7db668,deepseek-flash,langgraph_v4,case6,LIFObuffer,111.986,65.702,-41.33,16,16,+0.00,PASS,1,2,2,4016,2515,6531,14.96,max_rounds_reached (2)
 2026-12-21 23:01:53,v5_core_b_var2,b7db668,deepseek-flash,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,296.058,+0.00,71,71,+0.00,BASELINE,0,2,2,6206,2273,8479,31.02,max_rounds_reached (2)
+2026-12-23 18:41:31,v6a_local_pub,92bb45d,local-full,langgraph_v4,case1,barrel_shifter,44.688,40.964,-8.33,3,3,+0.00,PASS,1,0,0,0,0,0,9.59,local_only (full)
+2026-12-23 18:41:37,v6a_local_pub,92bb45d,local-full,langgraph_v4,case2,fp_rounding,88.046,88.046,+0.00,11,11,+0.00,BASELINE,0,0,0,0,0,0,5.30,local_only (full)
+2026-12-23 18:41:47,v6a_local_pub,92bb45d,local-full,langgraph_v4,case3,fixed_point_subtractor,426.132,409.108,-4.00,32,32,+0.00,PASS,1,0,0,0,0,0,10.50,local_only (full)
+2026-12-23 18:42:46,v6a_local_pub,92bb45d,local-full,langgraph_v4,case4,div_16bit,794.010,715.008,-9.95,61,59,-3.28,PASS,1,0,0,0,0,0,58.43,local_only (full)
+2026-12-23 18:42:58,v6a_local_pub,92bb45d,local-full,langgraph_v4,case5,verified_accu,76.342,63.042,-17.42,51,51,+0.00,PASS,1,0,0,0,0,0,12.05,local_only (full)
+2026-12-23 18:42:59,v6a_local_pub,92bb45d,local-full,langgraph_v4,case6,LIFObuffer,111.986,111.986,+0.00,16,16,+0.00,BASELINE,0,0,0,0,0,0,1.19,local_only (full)
+2026-12-23 18:43:12,v6a_local_pub,92bb45d,local-full,langgraph_v4,case7,verified_adder_64bit,485.716,480.130,-1.15,68,56,-17.65,PASS,1,0,0,0,0,0,12.66,local_only (full)
+2026-12-23 18:43:38,v6a_local_pub,92bb45d,local-full,langgraph_v4,case8,verified_radix2_div,238.602,222.376,-6.80,80,76,-5.00,PASS,1,0,0,0,0,0,26.35,local_only (full)
+2026-12-23 18:43:52,v6a_local_blind,92bb45d,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,296.058,+0.00,71,71,+0.00,BASELINE,0,0,0,0,0,0,10.52,local_only (full)
+2026-12-23 18:44:05,v6a_local_blind,92bb45d,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,0,0,0,0,0,10.79,local_only (full)

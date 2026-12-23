@@ -75,6 +75,8 @@ def main() -> None:
                     help="显式关闭轻量按需 Portfolio（消融/排障用）")
     ap.add_argument("--local-mode", default="full", choices=["none", "src", "rtlil", "abc", "full"],
                     help="0-Token 本地跨层优化模式：none=关闭 / src=仅源码重写 / rtlil=仅RTLIL算术改写 / abc=仅四态隔离ABC / full=全栈")
+    ap.add_argument("--deep-local", action="store_true",
+                    help="显式启用可选慢速 ABC 配方 xsafe-deepsyn（默认关闭；仅影响 0-Token 本地引擎）")
     ap.add_argument("--experience-db", default=None,
                     help="跨电路经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
     ap.add_argument("--skill-mode", default="always", choices=["off", "always", "on_stall"],
@@ -165,6 +167,7 @@ def main() -> None:
             "enable_formal": not bool(args.no_formal),
             "formal_timeout": int(args.formal_timeout),
             "local_mode": args.local_mode,
+            "deep_local": bool(args.deep_local),
             "experience_db": resolved_exp_db,
             "skill_mode": args.skill_mode,
             "record_csv": not args.no_csv,

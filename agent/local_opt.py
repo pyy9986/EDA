@@ -682,11 +682,13 @@ def apply_addsub_mux_sharing(doc: dict[str, Any], top: str, use_sklansky: bool =
     return changed
 
 
-def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") -> bool:
-    """Fuse unsigned compare + subtract pairs into borrow-subtractors (hybrid or all-Sklansky)."""
-    mod = doc["modules"][top]
+def _collect_cmp_sub_matches(
+    mod: dict[str, Any],
+) -> tuple[
+    dict[tuple[tuple[Any, ...], tuple[Any, ...]], list[tuple[str, dict[str, Any]]]],
+    list[tuple[str, dict[str, Any], tuple[tuple[Any, ...], tuple[Any, ...]], str, int]],
+]:
     tainted = _tainted_bits(mod)
-    pb = PrefixBuilder(mod)
     subs: dict[tuple[tuple[Any, ...], tuple[Any, ...]], list[tuple[str, dict[str, Any]]]] = {}
     for cname, cell in list(mod["cells"].items()):
         if cell["type"] != "$sub" or not _is_unsigned(cell):
@@ -711,9 +713,20 @@ def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") ->
             matched.append((cname, cell, (pb_in, pa), inv, w))
         elif (pa, pb_in) in subs:
             matched.append((cname, cell, (pa, pb_in), cell["type"][1:], w))
+    return subs, matched
 
-    if len(matched) < 2:
+
+def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") -> bool:
+    """Fuse unsigned compare + subtract pairs into borrow-subtractors (hybrid or all-Sklansky)."""
+    mod = doc["modules"][top]
+    subs, matched = _collect_cmp_sub_matches(mod)
+
+    # Even a single unsigned compare+subtract pair is worth fusing.  The two
+    # RTLIL rules ("hybrid-cmp-sub" and "cmp-sub-all-sklansky") still exercise
+    # both the hybrid and the all-Sklansky variant when len(matched) == 1.
+    if not matched:
         return False
+    pb = PrefixBuilder(mod)
 
     for idx, (cname, cell, key, cmp_mode, w) in enumerate(matched):
         if key not in subs:
@@ -933,14 +946,49 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         'techmap\nopt -fast\nabc -g simple -script "+strash; balance; rewrite -l; refactor -l; balance; dch; map -B 0.0"\nopt_clean',
     ),
     (
-        "xsafe-deepsyn",
-        'techmap\nopt -fast\nabc -g aig -script "+&get -n; &st; &deepsyn -I 4 -J 30 -T 2; &put"\nopt_clean',
+        "xsafe-abc-D1",
+        "techmap\nopt -fast\nabc -D 1 -g aig\nopt_clean",
+    ),
+    (
+        "xsafe-resyn2rs",
+        'techmap\nopt -fast\nabc -g aig -script "+strash; balance; rewrite -l; refactor -l; balance; rewrite -l; rewrite -z -l; balance; refactor -z -l; rewrite -z -l; balance; &get -n; &dch; &dc2; &put; balance"\nopt_clean',
     ),
     (
         "xsafe-depth-bal-rw",
         'techmap\nopt -fast\nabc -g aig -script "+strash; balance; rewrite -l; refactor -l; balance; rewrite -z -l; balance; refactor -z -l; balance"\nopt_clean',
     ),
 ]
+
+# Expensive optional recipes (kept out of the default list: zero wins and very
+# slow on the recorded suites).  Only an explicit `deep_local` request enables them.
+XSAFE_OPTIONAL_ABC_RECIPES: dict[str, str] = {
+    "xsafe-deepsyn": 'techmap\nopt -fast\nabc -g aig -script "+&get -n; &st; &deepsyn -I 4 -J 30 -T 2; &put"\nopt_clean',
+}
+
+# A depth-violating local near seed only gets the fastest four depth-recovery
+# recipes in Phase 4 to bound the extra wall-clock cost.
+XSAFE_NEAR_SEED_RECIPES: tuple[str, ...] = (
+    "xsafe-level-aig",
+    "xsafe-dc2-bal-rw",
+    "xsafe-abc-D1",
+    "xsafe-resyn2rs",
+)
+
+
+def _active_abc_recipes(deep_local: bool = False) -> list[tuple[str, str]]:
+    recipes = list(XSAFE_ABC_RECIPES)
+    if deep_local:
+        recipes.extend(XSAFE_OPTIONAL_ABC_RECIPES.items())
+    return recipes
+
+
+def _is_local_near_seed(area: float, depth: int, base_area: float, base_depth: int) -> bool:
+    """Potentially recoverable depth-violating candidate: >=3% area win, +1..+6 ltp."""
+    return area <= base_area * 0.97 and base_depth < depth <= base_depth + 6
+
+
+def _local_seed_key(rtl: str) -> str:
+    return re.sub(r"\s+", " ", _strip_comments(rtl or "")).strip()
 
 
 def _elaborate_json(source: str, top: str, work_dir: str, opts: str = _KEEP_UNDEFINED) -> dict[str, Any] | None:
@@ -962,6 +1010,14 @@ def _elaborate_json(source: str, top: str, work_dir: str, opts: str = _KEEP_UNDE
         return json.load(open(ir_json, encoding="utf-8"))
     except Exception:
         return None
+
+
+def _has_single_cmp_sub_pair(source: str, top: str, work_dir: str) -> bool:
+    doc = _elaborate_json(source, top, work_dir, opts=_KEEP_UNDEFINED)
+    if not doc or top not in doc.get("modules", {}):
+        return False
+    _, matched = _collect_cmp_sub_matches(doc["modules"][top])
+    return len(matched) == 1
 
 
 def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str, work_dir: str) -> str | None:
@@ -1013,13 +1069,13 @@ def _generate_xsafe_abc_candidate(
         return None
     mod = doc["modules"][top]
     tainted = _tainted_bits(mod)
-    has_seq = any(SEQ_CELL_RE.fullmatch(c["type"]) for c in mod.get("cells", {}).values())
     mapped_v = os.path.join(work_dir, "mapped.v")
     map_ys = mapped_v.replace("\\", "/")
     in_ys = os.path.join(work_dir, "input.v").replace("\\", "/")
 
-    seq_direct = {"xsafe-share", "xsafe-dc2-bal-rw", "xsafe-simple-bal"}
-    if not tainted and (recipe_name in seq_direct or not has_seq):
+    # Only explicit X/Z taint needs the four-state isolation path.  Every
+    # untainted circuit (combinational or sequential) runs all recipes in place.
+    if not tainted:
         script = (
             f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
             f"opt_expr\nopt_clean\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
@@ -1060,6 +1116,8 @@ def _eval_and_accept(
     enable_formal: bool,
     formal_timeout: int,
     eda_timeout: int,
+    base_area: float | None = None,
+    near_sink: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Run 1s PPA prescreen first; only invoke equivalence check if PPA beats current best."""
     cand_dir = os.path.join(work_dir, f"local_{label}")
@@ -1091,7 +1149,24 @@ def _eval_and_accept(
         best_depth=best["depth"],
         base_depth=base_depth,
     )
+    # Hard acceptance red line: a candidate may never exceed the original
+    # baseline area, even on the best-so-far depth-improvement path.
+    if better and base_area is not None and not (prof["area"] < base_area):
+        better = False
+        reason = f"area_not_below_baseline ({prof['area']:.3f} >= {base_area:.3f})"
     if not better:
+        if (
+            near_sink is not None
+            and base_area is not None
+            and _is_local_near_seed(float(prof["area"]), int(prof["depth"]), base_area, base_depth)
+            and (not near_sink or float(prof["area"]) < near_sink[0]["area"])
+        ):
+            near_sink[:] = [{
+                "rtl": cand_rtl,
+                "area": float(prof["area"]),
+                "depth": int(prof["depth"]),
+                "label": label,
+            }]
         return False, {
             "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
             "status": "PRESCREEN_SKIP", "tokens": 0, "note": f"{label}: {reason}",
@@ -1151,6 +1226,7 @@ def run_local_cross_layer(
     enable_formal = bool(state.get("enable_formal", True))
     formal_timeout = int(state.get("formal_timeout", 12))
     eda_timeout = int(state.get("eda_timeout", 120))
+    base_area = float(base_prof["area"])
     base_depth = int(base_prof["depth"])
 
     best: dict[str, Any] = {
@@ -1164,11 +1240,15 @@ def run_local_cross_layer(
         "win_labels": [],
     }
     history: list[dict[str, Any]] = []
+    # Phase 1-3 near seeds are profiled only (no equivalence check yet); at most
+    # one is kept: the smallest-area candidate within the bounded depth window.
+    local_near_seeds: list[dict[str, Any]] = []
     common_kw = dict(
         baseline_path=baseline_path,
         top=top,
         work_dir=work_dir,
         best=best,
+        base_area=base_area,
         base_depth=base_depth,
         tb_file=tb_file,
         equiv_tb_mode=equiv_tb_mode,
@@ -1178,6 +1258,17 @@ def run_local_cross_layer(
         formal_timeout=formal_timeout,
         eda_timeout=eda_timeout,
     )
+
+    def _log_retained_near_seed(entry: dict[str, Any], label: str) -> None:
+        if entry.get("status") != "PRESCREEN_SKIP":
+            return
+        if local_near_seeds and local_near_seeds[0]["label"] == label:
+            print(
+                f"[agent] [{state.get('case_name', top)}] Local near seed retained: {label} "
+                f"area={local_near_seeds[0]['area']:.3f}, ltp={local_near_seeds[0]['depth']} "
+                f"(base_area={base_area:.3f}, base_depth={base_depth})",
+                flush=True,
+            )
 
     if local_mode in ("src", "full"):
         # Phase 1: Composable generic source-level rewrites
@@ -1189,7 +1280,9 @@ def run_local_cross_layer(
                 continue
             if _strip_comments(cand) == base_clean:
                 continue
-            won, entry = _eval_and_accept(cand, label, "local_src", **common_kw)
+            won, entry = _eval_and_accept(
+                cand, label, "local_src", near_sink=local_near_seeds, **common_kw
+            )
             history.append(entry)
             if won:
                 print(
@@ -1197,15 +1290,33 @@ def run_local_cross_layer(
                     f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
                     flush=True,
                 )
+            else:
+                _log_retained_near_seed(entry, label)
 
     if local_mode in ("rtlil", "full"):
         # Phase 2 & 3: Word-level RTLIL arithmetic transforms
+        cmp_sub_seed: str | None = None
+        cmp_sub_single = False
         for mode in RTLIL_ARITH_RULES:
+            seed_for_mode = best["rtl"]
+            if mode in ("hybrid-cmp-sub", "cmp-sub-all-sklansky"):
+                # With exactly one match, generate both compare+subtract
+                # variants from the same snapshot so a win by the hybrid never
+                # hides the all-Sklansky variant.  Multi-pair circuits keep
+                # their original best-so-far chaining behavior.
+                if cmp_sub_seed is None:
+                    cmp_sub_seed = best["rtl"]
+                    with tempfile.TemporaryDirectory(prefix="rtlil_cmp_probe_") as td:
+                        cmp_sub_single = _has_single_cmp_sub_pair(cmp_sub_seed, top, td)
+                if cmp_sub_single:
+                    seed_for_mode = cmp_sub_seed
             with tempfile.TemporaryDirectory(prefix=f"rtlil_{mode}_") as td:
-                cand = _generate_arith_candidate(best["rtl"], baseline_rtl, top, mode, td)
+                cand = _generate_arith_candidate(seed_for_mode, baseline_rtl, top, mode, td)
             if not cand:
                 continue
-            won, entry = _eval_and_accept(cand, mode, "local_rtlil", **common_kw)
+            won, entry = _eval_and_accept(
+                cand, mode, "local_rtlil", near_sink=local_near_seeds, **common_kw
+            )
             history.append(entry)
             if won:
                 print(
@@ -1213,23 +1324,50 @@ def run_local_cross_layer(
                     f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
                     flush=True,
                 )
+            else:
+                _log_retained_near_seed(entry, mode)
 
-    # Phase 4: 4-state taint-isolated ABC refinement (both `abc` and `full` modes)
+    # Phase 4: ABC refinement (both `abc` and `full` modes).  Seeds are the
+    # deduplicated [current best, original baseline] plus the optional local
+    # near seed (at most three seeds); a near seed runs only the fastest four
+    # depth-recovery recipes to bound wall-clock cost.
     if local_mode in ("abc", "full"):
-        seed_rtl = best["rtl"]
-        for recipe_name, recipe_cmd in XSAFE_ABC_RECIPES:
-            with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
-                cand = _generate_xsafe_abc_candidate(seed_rtl, baseline_rtl, top, recipe_name, recipe_cmd, td)
-            if not cand:
-                continue
-            won, entry = _eval_and_accept(cand, recipe_name, "local_abc", **common_kw)
-            history.append(entry)
-            if won:
-                print(
-                    f"[agent] [{state.get('case_name', top)}] Local {recipe_name} WIN: "
-                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
-                    flush=True,
-                )
+        recipes = _active_abc_recipes(bool(state.get("deep_local", False)))
+        seeds: list[dict[str, Any]] = []
+        seen_seed_keys: set[str] = set()
+
+        def _add_seed(rtl: str, origin: str) -> None:
+            key = _local_seed_key(rtl)
+            if not key or key in seen_seed_keys:
+                return
+            seen_seed_keys.add(key)
+            seeds.append({"rtl": rtl, "origin": origin})
+
+        _add_seed(best["rtl"], "best")
+        _add_seed(baseline_rtl, "baseline")
+        for near in local_near_seeds:
+            _add_seed(near["rtl"], "near")
+        for seed in seeds[:3]:
+            origin = seed["origin"]
+            seed_recipes = recipes
+            if origin == "near":
+                seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
+            for recipe_name, recipe_cmd in seed_recipes:
+                label = recipe_name if origin == "best" else f"{recipe_name}__{origin}"
+                with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
+                    cand = _generate_xsafe_abc_candidate(
+                        seed["rtl"], baseline_rtl, top, recipe_name, recipe_cmd, td
+                    )
+                if not cand:
+                    continue
+                won, entry = _eval_and_accept(cand, label, "local_abc", **common_kw)
+                history.append(entry)
+                if won:
+                    print(
+                        f"[agent] [{state.get('case_name', top)}] Local {label} WIN: "
+                        f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                        flush=True,
+                    )
 
     best["history"] = history
     best["elapsed_sec"] = time.time() - t0
@@ -1246,10 +1384,14 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
     best_depth = int(state["best_depth"])
     work_dir = os.path.abspath(state["work_dir"])
 
+    recipe_map = dict(XSAFE_ABC_RECIPES)
+    # Ordered by depth-recovery efficiency (fastest/most effective first).
     target_recipes = [
-        ("xsafe-level-aig", dict(XSAFE_ABC_RECIPES)["xsafe-level-aig"]),
-        ("xsafe-simple-bal", dict(XSAFE_ABC_RECIPES)["xsafe-simple-bal"]),
-        ("xsafe-dc2-bal-rw", dict(XSAFE_ABC_RECIPES)["xsafe-dc2-bal-rw"]),
+        ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
+        ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
+        ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
+        ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
+        ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
     ]
     for rname, rcmd in target_recipes:
         with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:

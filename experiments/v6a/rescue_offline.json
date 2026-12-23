@@ -1,0 +1,58 @@
+[
+  {
+    "case": "case5",
+    "source": "v5_core_local local_src-gate-acc near candidate (area -15.0%, ltp +3)",
+    "base_area": 76.342,
+    "base_depth": 51,
+    "near_area": 64.904,
+    "near_depth": 54,
+    "rescued": true,
+    "sec": 1.89,
+    "area": 63.84,
+    "depth": 48,
+    "recipe": "xsafe-level-aig",
+    "equiv": "PASS",
+    "equiv_evidence": "VERIFIED-INDUCT",
+    "equiv_src": "formal-equiv_induct"
+  },
+  {
+    "case": "case8",
+    "source": "v5_core_local xsafe-simple-bal depth-violating lower-area candidate (outside +6 window)",
+    "base_area": 238.602,
+    "base_depth": 80,
+    "near_area": 227.696,
+    "near_depth": 91,
+    "rescued": false,
+    "sec": 8.77
+  },
+  {
+    "case": "case8_near_window",
+    "source": "v6a_local_pub Phase-4 baseline-seed xsafe-simple-bal candidate (area -4.01%, ltp 73 below base 80; rejected only because best was already better)",
+    "base_area": 238.602,
+    "base_depth": 80,
+    "near_area": 229.026,
+    "near_depth": 73,
+    "rescued": false,
+    "sec": 8.74
+  },
+  {
+    "case": "hidden_sim_01",
+    "source": "stored LLM near_best candidate from v5_core_blind round 1 (area -3.05%, ltp +3)",
+    "base_area": 296.058,
+    "base_depth": 71,
+    "near_area": 287.014,
+    "near_depth": 74,
+    "rescued": false,
+    "sec": 7.51
+  },
+  {
+    "case": "hidden_sim_01_var3_r2",
+    "source": "stored LLM near_best candidate from v5_core_var3 round 2 (area -6.8%, ltp +3)",
+    "base_area": 296.058,
+    "base_depth": 71,
+    "near_area": 275.842,
+    "near_depth": 74,
+    "rescued": false,
+    "sec": 7.53
+  }
+]

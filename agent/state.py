@@ -35,6 +35,7 @@ class OptState(TypedDict, total=False):
     enable_formal: bool
     formal_timeout: int
     local_mode: str             # "none" | "src" | "rtlil" | "abc" | "full"
+    deep_local: bool            # opt-in slow ABC recipe (xsafe-deepsyn); default off
     experience_db: str
     skill_mode: str             # "off" | "always" | "on_stall"
     seen_digests: list[str]
