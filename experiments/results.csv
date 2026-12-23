@@ -192,3 +192,6 @@ timestamp,exp_tag,git_commit,model,strategy,case,top,base_area,opt_area,area_del
 2026-12-23 19:31:52,v6c_local_pub,883c02b,local-full,langgraph_v4,case8,verified_radix2_div,238.602,227.962,-4.46,80,70,-12.50,PASS,1,0,0,0,0,0,25.51,local_only (full)
 2026-12-23 19:32:21,v6c_local_blind,883c02b,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,0,0,0,0,0,22.86,local_only (full)
 2026-12-23 19:32:33,v6c_local_blind,883c02b,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,242.592,+0.00,86,86,+0.00,BASELINE,0,0,0,0,0,0,9.60,local_only (full)
+2026-12-23 19:50:34,v6d_local_blind,fdf557d,local-full,langgraph_v4,hidden_sim_01,fifo_mac_ctrl,296.058,294.196,-0.63,71,71,+0.00,PASS,1,0,0,0,0,0,27.01,local_only (full)
+2026-12-23 19:50:47,v6d_local_blind,fdf557d,local-full,langgraph_v4,hidden_sim_02,iter_signed_alu,242.592,236.208,-2.63,86,86,+0.00,PASS,1,0,0,0,0,0,10.52,local_only (full)
+2026-12-23 19:51:03,v6d_local_case5,fdf557d,local-full,langgraph_v4,case5,verified_accu,76.342,61.978,-18.82,51,50,-1.96,PASS,1,0,0,0,0,0,12.69,local_only (full)
