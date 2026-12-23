@@ -253,6 +253,7 @@ def check_equivalence(
     circuit_type: str = "auto",
     enable_formal: bool = True,
     formal_timeout: int = 12,
+    smt_bmc: bool = False,
 ) -> dict[str, Any]:
     """Run layered equiv_agent.py (L0/L1/L2) and return structured status + summary."""
     os.makedirs(equiv_dir, exist_ok=True)
@@ -288,6 +289,8 @@ def check_equivalence(
     ]
     if not enable_formal:
         cmd.append("--no-formal")
+    if smt_bmc:
+        cmd.append("--smt-bmc")
     effective_mode = equiv_tb_mode
     if equiv_tb_mode == "file" and tb_file and os.path.isfile(tb_file):
         cmd.extend(["--tb-file", os.path.abspath(tb_file)])
@@ -332,7 +335,7 @@ def check_equivalence(
     m_ev = re.search(r"验证证据(?:等级)?\**\s*[：:]\s*\**\s*([^\s*]+)", log_text)
     evidence = m_ev.group(1) if m_ev else ""
     if not evidence:
-        if tb_source in ("formal-equiv_simple", "formal-sat"):
+        if tb_source in ("formal-equiv_simple", "formal-sat", "formal-abc-sat"):
             evidence = "VERIFIED-SAT"
         elif tb_source == "formal-equiv_induct":
             evidence = "VERIFIED-INDUCT"

@@ -24,6 +24,9 @@ scripts/test_equiv_v3.py —— v3 分层等价验证专项自检（刻意禁用
   5. E 组（v5_core 评审隐患回归）：
      - 含显式 `'x` 的合法等价设计：L1c 必须跳过 2 态 BMC 交回 L2，零误杀；
        BMC 第 1 拍只允许约束被静态确认的唯一高有效复位门控使能。
+  6. F 组（v6b L1b-ABC 宽算术组合电路无界证明）：
+     - 16 位除法器合法优化版本：`formal-abc-sat` PASS + VERIFIED-SAT 且 < 3s；
+     - 注入单处边界 `< → <=` 错误：`formal-abc-sat` 直接 FAIL（零漏放）。
 """
 
 from __future__ import annotations
@@ -31,12 +34,13 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from agent import eda  # noqa: E402
+from agent import eda, local_opt  # noqa: E402
 import equiv_agent  # noqa: E402
 
 
@@ -165,8 +169,10 @@ def test_all() -> None:
         c3_v1 = os.path.join(ROOT_DIR, "out_agent", "v1_baseline", "case3", "optimized.v")
         if os.path.isfile(c3_v1):
             r_c3_sat = _run_eq(c3_gold, c3_v1, "fixed_point_subtractor", os.path.join(td, "c3_v1_sat"), "comb", True)
-            assert r_c3_sat["status"] == "FAIL" and r_c3_sat["tb_source"] == "formal-sat", (
-                f"Expected formal-sat to catch case3 v1 overflow bug! got {r_c3_sat}"
+            assert r_c3_sat["status"] == "FAIL" and r_c3_sat["tb_source"] in (
+                "formal-abc-sat", "formal-sat"
+            ), (
+                f"Expected formal-abc-sat/formal-sat to catch case3 v1 overflow bug! got {r_c3_sat}"
             )
             print(f"  [PASS] case3_v1_overflow_bug caught by L1 {r_c3_sat['tb_source']}: "
                   f"{eda.summarize_error_note('equiv', r_c3_sat['summary'])}")
@@ -324,6 +330,98 @@ endmodule
 """
         assert equiv_agent._reset_enable_gate(ungated_src, "rst", ["push", "pop"]) == ""
         print("  [PASS] reset-gate constraint: single confirmed high-active gate only (low-active/ungated -> reset only)")
+
+        print("\n=== [F 组] v6b L1b-ABC 宽算术组合电路无界证明（16 位除法器） ===")
+        c4_gold = os.path.join(ROOT_DIR, "case", "case4", "rtl.v")
+        c4_src = open(c4_gold, encoding="utf-8").read()
+        with tempfile.TemporaryDirectory(prefix="abc_wide_arith_") as c4_td:
+            c4_opt_src = local_opt._generate_arith_candidate(
+                c4_src, c4_src, "div_16bit", "hybrid-cmp-sub", c4_td
+            )
+            assert c4_opt_src, "failed to generate legal case4 optimized variant"
+            c4_opt = _write(os.path.join(c4_td, "case4_opt.v"), c4_opt_src)
+            abc_ready = equiv_agent._formal_sibling_tool(equiv_agent.YOSYS_BIN, "yosys-abc") is not None
+            t0 = time.time()
+            r_pos = _run_eq(c4_gold, c4_opt, "div_16bit", os.path.join(td, "abc_pos"), "comb", True)
+            pos_sec = time.time() - t0
+            assert r_pos["status"] == "PASS", f"ABC positive false kill: {r_pos}"
+            assert r_pos["evidence"] == "VERIFIED-SAT", f"expected unbounded SAT evidence: {r_pos}"
+            if abc_ready:
+                assert r_pos["tb_source"] == "formal-abc-sat", (
+                    f"expected L1b-ABC main path, got {r_pos['tb_source']}"
+                )
+                assert pos_sec < 3.0, f"L1b-ABC proof too slow: {pos_sec:.2f}s"
+            print(
+                f"  [PASS] case4 legal optimization: PASS + {r_pos['evidence']} "
+                f"via {r_pos['tb_source']} in {pos_sec:.2f}s"
+            )
+
+            c4_old = "assign gt4 = ((9'($unsigned(b_reg))) < (candidate4));"
+            c4_bad = "assign gt4 = ((9'($unsigned(b_reg))) <= (candidate4));"
+            c4_bug_src = c4_src.replace(c4_old, c4_bad)
+            assert c4_bug_src != c4_src, "case4 bug injection pattern not found"
+            c4_bug = _write(os.path.join(c4_td, "case4_bug.v"), c4_bug_src)
+            r_neg = _run_eq(c4_gold, c4_bug, "div_16bit", os.path.join(td, "abc_neg"), "comb", True)
+            assert r_neg["status"] == "FAIL", f"ABC negative false PASS: {r_neg}"
+            if abc_ready:
+                assert r_neg["tb_source"] == "formal-abc-sat", (
+                    f"expected L1b-ABC to catch the single-bit bug, got {r_neg['tb_source']}"
+                )
+            print(
+                f"  [PASS] case4 single-boundary bug (< -> <=): FAIL "
+                f"via {r_neg['tb_source']} (zero false positive)"
+            )
+
+        print("\n=== [G 组] 可选 L1c-SMTBMC（bitwuzla，默认关闭）后端自检 ===")
+        if (
+            equiv_agent._formal_sibling_tool(equiv_agent.YOSYS_BIN, "yosys-smtbmc") is not None
+            and equiv_agent._formal_sibling_tool(equiv_agent.YOSYS_BIN, "bitwuzla") is not None
+        ):
+            smt_gold_src = """module smt_seq_probe(input clk, input rst, input a, output reg hit);
+  reg seen;
+  always @(posedge clk) begin
+    if (rst) begin seen <= 1'b0; hit <= 1'b0; end
+    else begin
+      seen <= a;
+      hit <= seen && a;
+    end
+  end
+endmodule
+"""
+            smt_bug_src = smt_gold_src.replace("hit <= seen && a;", "hit <= seen;")
+            assert smt_bug_src != smt_gold_src, "SMTBMC probe bug injection failed"
+            smt_gold = _write(os.path.join(td, "smt_probe", "gold.v"), smt_gold_src)
+            smt_bug = _write(os.path.join(td, "smt_probe", "bug.v"), smt_bug_src)
+            smt_ports = equiv_agent.yosys_ports(smt_gold, "smt_seq_probe")
+            smt_sig = equiv_agent.analyze_rtl_signals(smt_ports, smt_gold_src)
+            smt_clock = smt_sig["clk"]
+            smt_reset, smt_active_low = smt_sig["resets"][0]
+            smt_active_val = 0 if smt_active_low else 1
+            smt_reset_gate = equiv_agent._reset_enable_gate(
+                smt_gold_src, smt_reset, list(smt_sig.get("enables") or [])
+            )
+            r_smt_ok = equiv_agent._run_smtbmc_seq_bmc(
+                smt_gold, smt_gold, "smt_seq_probe", ["hit"], smt_ports, smt_gold_src,
+                smt_clock, smt_reset, smt_active_val, 1 - smt_active_val,
+                smt_reset_gate, 6, 12, equiv_agent.YOSYS_BIN,
+            )
+            assert r_smt_ok is not None and r_smt_ok[0] == "INCONCLUSIVE" and r_smt_ok[1] == "formal-bmc-6-ok", (
+                f"SMTBMC self-equivalence probe failed: {r_smt_ok}"
+            )
+            r_smt_bug = equiv_agent._run_smtbmc_seq_bmc(
+                smt_gold, smt_bug, "smt_seq_probe", ["hit"], smt_ports, smt_gold_src,
+                smt_clock, smt_reset, smt_active_val, 1 - smt_active_val,
+                smt_reset_gate, 6, 12, equiv_agent.YOSYS_BIN,
+            )
+            assert r_smt_bug is not None and r_smt_bug[0] == "FAIL" and "t=" in r_smt_bug[2][0], (
+                f"SMTBMC bug probe false PASS: {r_smt_bug}"
+            )
+            print(
+                f"  [PASS] bitwuzla SMTBMC(optional): self=BOUNDED-6 PASS, bug=FAIL "
+                f"({r_smt_bug[2][0].split('（')[0]})"
+            )
+        else:
+            print("  [SKIP] yosys-smtbmc/bitwuzla 缺失，可选 SMTBMC 后端按设计跳过")
 
     print("\n========================================================")
     print("全部 v3 分层等价验证自检通过（含 BMC 新负样本与 v5_core 隐患修复；零误杀、零假 PASS）！")
