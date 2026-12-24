@@ -1,0 +1,80 @@
+.model verified_accu
+.inputs n4 n5 n6 n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 n22 n23 n31 n32
+.outputs n29 n33 n36 n37 n70 n73 n77 n80 n84 n88 n91 n94 n98 n100 n101
+.gate INV_X1 A=n24 ZN=n25
+.gate INV_X1 A=n13 ZN=n26
+.gate NOR3_X1 A1=n25 A2=n27 A3=n28 ZN=n29
+.gate INV_X1 A=n24 ZN=n30
+.gate INV_X1 A=n31 ZN=n28
+.gate INV_X1 A=n32 ZN=n27
+.gate OR2_X1 A1=n29 A2=n24 ZN=n33
+.gate NAND2_X1 A1=n28 A2=n27 ZN=n34
+.gate XNOR2_X1 A=n31 B=n32 ZN=n35
+.gate NOR3_X1 A1=n29 A2=n30 A3=n35 ZN=n36
+.gate NOR3_X1 A1=n29 A2=n30 A3=n32 ZN=n37
+.gate INV_X1 A=n5 ZN=n38
+.gate INV_X1 A=n6 ZN=n39
+.gate NAND2_X1 A1=n34 A2=n24 ZN=n40
+.gate NAND2_X1 A1=n11 A2=n21 ZN=n41
+.gate NOR2_X1 A1=n11 A2=n21 ZN=n42
+.gate XNOR2_X1 A=n10 B=n20 ZN=n43
+.gate NAND2_X1 A1=n9 A2=n19 ZN=n44
+.gate AND2_X1 A1=n8 A2=n18 ZN=n45
+.gate XOR2_X1 A=n8 B=n18 Z=n46
+.gate INV_X1 A=n46 ZN=n47
+.gate NAND2_X1 A1=n7 A2=n17 ZN=n48
+.gate NOR2_X1 A1=n7 A2=n17 ZN=n49
+.gate INV_X1 A=n7 ZN=n50
+.gate AND2_X1 A1=n6 A2=n16 ZN=n51
+.gate NAND2_X1 A1=n5 A2=n15 ZN=n52
+.gate NAND2_X1 A1=n4 A2=n14 ZN=n53
+.gate INV_X1 A=n53 ZN=n54
+.gate XNOR2_X1 A=n5 B=n15 ZN=n55
+.gate OAI21_X1 A=n52 B1=n53 B2=n55 ZN=n56
+.gate XOR2_X1 A=n6 B=n16 Z=n57
+.gate AOI21_X1 A=n51 B1=n56 B2=n57 ZN=n58
+.gate AOI21_X1 A=n49 B1=n58 B2=n48 ZN=n59
+.gate AOI211_X1 A=n47 B=n49 C1=n58 C2=n48 ZN=n60
+.gate INV_X1 A=n8 ZN=n61
+.gate XOR2_X1 A=n9 B=n19 Z=n62
+.gate OAI21_X1 A=n62 B1=n60 B2=n45 ZN=n63
+.gate AOI21_X1 A=n43 B1=n44 B2=n63 ZN=n64
+.gate AOI21_X1 A=n64 B1=n20 B2=n10 ZN=n65
+.gate AOI21_X1 A=n42 B1=n65 B2=n41 ZN=n66
+.gate AOI211_X1 A=n67 B=n42 C1=n65 C2=n41 ZN=n68
+.gate XNOR2_X1 A=n23 B=n68 ZN=n69
+.gate NOR2_X1 A1=n40 A2=n69 ZN=n70
+.gate AOI21_X1 A=n4 B1=n14 B2=n34 ZN=n71
+.gate AOI211_X1 A=n72 B=n71 C1=n54 C2=n34 ZN=n73
+.gate INV_X1 A=n9 ZN=n74
+.gate OR2_X1 A1=n34 A2=n72 ZN=n75
+.gate XNOR2_X1 A=n53 B=n55 ZN=n76
+.gate OAI22_X1 A1=n38 A2=n75 B1=n76 B2=n40 ZN=n77
+.gate AOI21_X1 A=n40 B1=n56 B2=n57 ZN=n78
+.gate OAI21_X1 A=n78 B1=n57 B2=n56 ZN=n79
+.gate OAI21_X1 A=n79 B1=n75 B2=n39 ZN=n80
+.gate XNOR2_X1 A=n7 B=n17 ZN=n81
+.gate AOI21_X1 A=n40 B1=n58 B2=n81 ZN=n82
+.gate OAI21_X1 A=n82 B1=n81 B2=n58 ZN=n83
+.gate OAI21_X1 A=n83 B1=n75 B2=n50 ZN=n84
+.gate INV_X1 A=n10 ZN=n85
+.gate NOR2_X1 A1=n40 A2=n60 ZN=n86
+.gate OAI21_X1 A=n86 B1=n59 B2=n46 ZN=n87
+.gate OAI21_X1 A=n87 B1=n75 B2=n61 ZN=n88
+.gate NOR3_X1 A1=n45 A2=n60 A3=n62 ZN=n89
+.gate NAND3_X1 A1=n34 A2=n24 A3=n63 ZN=n90
+.gate OAI22_X1 A1=n74 A2=n75 B1=n89 B2=n90 ZN=n91
+.gate AND3_X1 A1=n43 A2=n44 A3=n63 ZN=n92
+.gate OR3_X1 A1=n40 A2=n64 A3=n92 ZN=n93
+.gate OAI21_X1 A=n93 B1=n75 B2=n85 ZN=n94
+.gate XNOR2_X1 A=n11 B=n21 ZN=n95
+.gate INV_X1 A=n11 ZN=n96
+.gate XNOR2_X1 A=n65 B=n95 ZN=n97
+.gate OAI22_X1 A1=n96 A2=n75 B1=n97 B2=n40 ZN=n98
+.gate NOR2_X1 A1=n22 A2=n66 ZN=n99
+.gate NOR3_X1 A1=n40 A2=n68 A3=n99 ZN=n100
+.gate INV_X1 A=n72 ZN=n101
+.gate INV_X1 A=n22 ZN=n67
+.gate NOR2_X1 A1=n26 A2=n12 ZN=n72
+.gate INV_X1 A=n72 ZN=n24
+.end

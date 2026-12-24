@@ -14,6 +14,281 @@ if ROOT_DIR not in sys.path:
 
 import tools  # noqa: E402
 
+DEFAULT_CONSTR_PATH = os.path.join(ROOT_DIR, "experiments", "abc_delay", "constraints.constr")
+DEFAULT_CONSTR_CONTENT = "set_driving_cell INV_X1\nset_load 10\n"
+_SLOW_GATE_BASES = (
+    "OAI33", "AOI33", "AOI222", "OAI222", "AOI221", "OAI221",
+    "OAI211", "AOI211", "NOR4", "NAND4", "FA", "HA",
+)
+# Backwards-compatible alias (legacy code may reference this name).
+_SLOW_GATE_NAMES = _SLOW_GATE_BASES
+
+_STIME_SUMMARY_RE = re.compile(
+    r'WireLoad\s*=\s*"([^"]+)".*?Gates\s*=\s*([0-9]+).*?'
+    r'Area\s*=\s*([0-9.]+).*?Delay\s*=\s*([0-9.]+)\s*ps'
+)
+_STIME_PATH_RE = re.compile(
+    r'Path\s+(\d+)\s+--\s+(\d+)\s*:\s*(\d+)\s+(\d+)\s+(\S+)\s+'
+    r'A\s*=\s*([0-9.]+)\s+Df\s*=\s*([0-9.]+)\s+.*?ps\s+'
+    r'S\s*=\s*([0-9.]+)\s+ps\s+Cin\s*=\s*([0-9.]+)\s*ff\s+'
+    r'Cout\s*=\s*([0-9.]+)\s*ff\s+Cmax\s*=\s*([0-9.]+)\s*ff\s+G\s*=\s*(-?[0-9]+)'
+)
+# Fallback for older ABC outputs without the full stime column set.
+_STIME_PATH_SIMPLE_RE = re.compile(
+    r'Path\s+\d+\s+--\s+\d+\s*:\s*\d+\s+(\d+)\s+([A-Z0-9_]+)\s+.*?Cout\s*=\s*([0-9.]+)\s*ff'
+)
+
+
+def ensure_constr_file(constr_path: str = "") -> str:
+    """Return an existing Liberty timing constraint file, creating the default if missing."""
+    if constr_path:
+        abs_p = os.path.abspath(constr_path)
+        if os.path.isfile(abs_p):
+            return abs_p
+    os.makedirs(os.path.dirname(DEFAULT_CONSTR_PATH), exist_ok=True)
+    if not os.path.isfile(DEFAULT_CONSTR_PATH):
+        with open(DEFAULT_CONSTR_PATH, "w", encoding="utf-8") as fh:
+            fh.write(DEFAULT_CONSTR_CONTENT)
+    return DEFAULT_CONSTR_PATH
+
+
+def _gate_base(cell: str) -> str:
+    return str(cell or "").split("_", 1)[0].upper()
+
+
+def _is_slow_gate(cell: str) -> bool:
+    return _gate_base(cell) in _SLOW_GATE_BASES
+
+
+def _is_seq_cell(cell: str) -> bool:
+    base = _gate_base(cell)
+    return base.startswith("DFF") or base in ("DLH", "DLL", "TLAT", "SDFF")
+
+
+def _cell_tags(cell: str) -> str:
+    tags: list[str] = []
+    if _is_seq_cell(cell):
+        tags.append("DFF/寄存器")
+    if _is_slow_gate(cell):
+        tags.append("慢复合门")
+    return ("[" + "+".join(tags) + "]") if tags else ""
+
+
+def _signal_name_from_endpoint(endpoint: str) -> str:
+    """Extract the RTL-visible signal from an ABC stime endpoint like 'pi3 (\\a [1])'."""
+    m = re.search(r"\((.+)\)", endpoint or "")
+    raw = (m.group(1) if m else endpoint or "").strip()
+    raw = raw.strip("\\").strip()
+    # Drop a trailing bit-select / range, then take the first dotted component.
+    raw = re.sub(r"\s*\[[^\]]*\]\s*$", "", raw).strip()
+    if not raw or raw.startswith("$"):
+        return ""
+    return raw.split(".", 1)[0].strip()
+
+
+def _trace_signal_line_nums(rtl_source: str, endpoint: str, max_lines: int = 3) -> list[int]:
+    """Best-effort RTL source-line lookup for an ABC critical-path endpoint signal."""
+    name = _signal_name_from_endpoint(endpoint)
+    if not rtl_source or not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+        return []
+    # Keep line numbers stable while blanking comments.
+    clean = re.sub(
+        r"/\*.*?\*/",
+        lambda mm: "\n" * mm.group(0).count("\n"),
+        rtl_source,
+        flags=re.S,
+    )
+    clean = re.sub(r"//[^\n]*", "", clean)
+    pat = re.compile(r"(?<![A-Za-z0-9_$])" + re.escape(name) + r"(?![A-Za-z0-9_$])")
+    lines: list[int] = []
+    for idx, line in enumerate(clean.splitlines(), start=1):
+        if pat.search(line):
+            lines.append(idx)
+            if len(lines) >= max_lines:
+                break
+    return lines
+
+
+def _format_endpoint_trace(rtl_source: str, endpoint: str) -> str:
+    name = _signal_name_from_endpoint(endpoint)
+    if not name:
+        return "综合生成名（无 RTL 标识符）"
+    lines = _trace_signal_line_nums(rtl_source, endpoint)
+    if lines:
+        return f"{name}@L" + ",L".join(str(x) for x in lines)
+    return f"{name}@未直接命中源码"
+
+
+def _empty_timing() -> dict[str, Any]:
+    return {
+        "delay_ps": None,
+        "n_timing_partitions": 0,
+        "wireload": "",
+        "crit_path_summary": "",
+        "crit_start": "",
+        "crit_end": "",
+        "unknown_cells": [],
+        "crit_stages": 0,
+        "crit_max_fanout": 0,
+        "crit_max_fanout_gate": "",
+        "crit_slow_gates": {},
+        "crit_path_gate_top": [],
+        "crit_delay_hotspots": [],
+        "crit_start_lines": [],
+        "crit_end_lines": [],
+    }
+
+
+def _parse_abc_timing(stdout: str, rtl_source: str = "") -> dict[str, Any]:
+    """Parse ABC `stime -p` summary and the worst critical path into compact diagnostics."""
+    lines = stdout.splitlines()
+    entries: list[tuple[int, str, int, float, float]] = []
+    for idx, ln in enumerate(lines):
+        m = _STIME_SUMMARY_RE.search(ln)
+        if m:
+            entries.append((idx, m.group(1), int(m.group(2)), float(m.group(3)), float(m.group(4))))
+
+    unknown_cells = sorted({
+        c for c in re.findall(r"Area for cell type (\S+) is unknown!", stdout)
+        if c != "$scopeinfo"
+    })
+    if not entries:
+        out = _empty_timing()
+        out["unknown_cells"] = unknown_cells
+        return out
+
+    worst_idx, wireload, _gates, _area, delay_ps = max(entries, key=lambda x: x[4])
+    # Collect lines belonging to the worst stime block up to the next summary or non-ABC line.
+    end_idx = len(lines)
+    for j in range(worst_idx + 1, len(lines)):
+        if _STIME_SUMMARY_RE.search(lines[j]) or "Executing " in lines[j] or "ABC RESULTS:" in lines[j]:
+            end_idx = j
+            break
+    block = lines[worst_idx:end_idx]
+    block_text = "\n".join(block)
+
+    # Prefer the rich parser; fall back to the earlier minimal columns if needed.
+    all_steps: list[dict[str, Any]] = []
+    for ln in block:
+        pm = _STIME_PATH_RE.search(ln)
+        if pm:
+            all_steps.append({
+                "path": int(pm.group(1)),
+                "node": int(pm.group(2)),
+                "fanin": int(pm.group(3)),
+                "fanout": int(pm.group(4)),
+                "gate": pm.group(5),
+                "df": float(pm.group(7)),
+            })
+    if not all_steps:
+        for ln in block:
+            pm = _STIME_PATH_SIMPLE_RE.search(ln)
+            if pm:
+                all_steps.append({
+                    "path": len(all_steps) + 1,
+                    "node": 0,
+                    "fanin": 0,
+                    "fanout": int(pm.group(1)),
+                    "gate": pm.group(2),
+                    "df": None,
+                })
+
+    gate_steps = [s for s in all_steps if str(s["gate"]).lower() not in ("pi", "po")]
+    stages = len(gate_steps)
+    max_fanout = 0
+    max_fanout_gate = ""
+    gate_counts: dict[str, int] = {}
+    slow_counts: dict[str, int] = {}
+    delay_by_gate: dict[str, list[float]] = {}
+    prev_df: float | None = None
+    for step in all_steps:
+        gate = str(step["gate"])
+        df = step.get("df")
+        if gate.lower() in ("pi", "po"):
+            prev_df = float(df) if df is not None else prev_df
+            continue
+        fo = int(step.get("fanout") or 0)
+        if fo > max_fanout:
+            max_fanout = fo
+            max_fanout_gate = gate
+        gate_counts[gate] = gate_counts.get(gate, 0) + 1
+        if _is_slow_gate(gate):
+            slow_counts[gate] = slow_counts.get(gate, 0) + 1
+        if df is not None:
+            base_df = float(prev_df) if prev_df is not None else 0.0
+            inc = max(0.0, float(df) - base_df)
+            bucket = delay_by_gate.setdefault(gate, [0.0, 0.0])
+            bucket[0] += inc
+            bucket[1] += 1.0
+            prev_df = float(df)
+
+    crit_start = ""
+    crit_end = ""
+    ep_m = re.search(r"Start-point\s*=\s*([^\n]+?)\.\s+End-point\s*=\s*([^\n]+?)\.\s*$", block_text, re.M)
+    if ep_m:
+        crit_start = ep_m.group(1).strip()
+        crit_end = ep_m.group(2).strip()
+
+    gate_top = sorted(gate_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    slow_hot = sorted(slow_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    delay_hot = sorted(delay_by_gate.items(), key=lambda kv: (-kv[1][0], kv[0]))[:3]
+    delay_hot_list = [
+        {"gate": g, "delay_ps": round(v[0], 2), "stages": int(v[1])}
+        for g, v in delay_hot
+    ]
+
+    parts: list[str] = [f"关键路径 delay_ps={delay_ps:.2f} ps"]
+    if stages:
+        parts.append(f"{stages} 级门")
+    if max_fanout:
+        fan_txt = f"最大扇出 {max_fanout}"
+        if max_fanout_gate:
+            fan_txt += f"（{max_fanout_gate}）"
+        parts.append(fan_txt)
+    lines_out: list[str] = ["，".join(parts)]
+
+    if gate_top:
+        gate_txt = ", ".join(f"{g}×{n}" for g, n in gate_top)
+        slow_txt = (
+            ", ".join(f"{g}×{n}" for g, n in slow_hot)
+            if slow_hot else "未命中 OAI33/AOI222/FA/HA 等慢复合门"
+        )
+        lines_out.append(f"路径主门型: {gate_txt}；慢门热点: {slow_txt}")
+    if delay_hot_list:
+        dh_txt = ", ".join(
+            f"{d['gate']} +{d['delay_ps']:.1f} ps×{d['stages']}" for d in delay_hot_list
+        )
+        lines_out.append(f"延迟增量热点: {dh_txt}")
+    if crit_start or crit_end:
+        lines_out.append(f"端点: {crit_start or '?'} -> {crit_end or '?'}")
+
+    start_lines = _trace_signal_line_nums(rtl_source, crit_start) if rtl_source and crit_start else []
+    end_lines = _trace_signal_line_nums(rtl_source, crit_end) if rtl_source and crit_end else []
+    if rtl_source and (crit_start or crit_end):
+        src_txt = (
+            f"源码定位: 起点 {_format_endpoint_trace(rtl_source, crit_start)}；"
+            f"终点 {_format_endpoint_trace(rtl_source, crit_end)}"
+        )
+        lines_out.append(src_txt)
+
+    return {
+        "delay_ps": delay_ps,
+        "n_timing_partitions": len(entries),
+        "wireload": wireload,
+        "crit_path_summary": "\n".join(lines_out),
+        "crit_start": crit_start,
+        "crit_end": crit_end,
+        "unknown_cells": unknown_cells,
+        "crit_stages": stages,
+        "crit_max_fanout": max_fanout,
+        "crit_max_fanout_gate": max_fanout_gate,
+        "crit_slow_gates": slow_counts,
+        "crit_path_gate_top": [[g, n] for g, n in gate_top],
+        "crit_delay_hotspots": delay_hot_list,
+        "crit_start_lines": start_lines,
+        "crit_end_lines": end_lines,
+    }
+
 
 def detect_top(rtl_path: str) -> str:
     text = open(rtl_path, encoding="utf-8", errors="replace").read()
@@ -72,13 +347,13 @@ def _parse_stat_cells(stdout: str) -> list[tuple[str, int, float]]:
     cells: list[tuple[str, int, float]] = []
     in_cells = False
     for line in block.splitlines():
-        if re.match(r"^\s*[0-9]+\s+[0-9.]+\s+cells\s*$", line):
+        if re.match(r"^\s*[0-9]+\s+[0-9][0-9.eE+-]*\s+cells\s*$", line):
             in_cells = True
             continue
         if in_cells:
-            if re.match(r"^\s*[0-9]+\s+[0-9.-]+\s+submodules\s*$", line) or "Chip area" in line:
+            if re.match(r"^\s*[0-9]+\s+[0-9][0-9.eE+-]*\s+submodules\s*$", line) or "Chip area" in line:
                 break
-            m = re.match(r"^\s*([0-9]+)\s+([0-9.]+)\s+([A-Za-z0-9_$\[\]]+)\s*$", line)
+            m = re.match(r"^\s*([0-9]+)\s+([0-9][0-9.eE+-]*)\s+([A-Za-z0-9_$\[\]]+)\s*$", line)
             if m:
                 cnt = int(m.group(1))
                 area = float(m.group(2))
@@ -124,8 +399,10 @@ def synthesize_and_profile(
     work_dir: str,
     tag: str,
     timeout: int = 120,
+    eval_mode: str = "demo",
+    constr_path: str = "",
 ) -> dict[str, Any]:
-    """Run Yosys + ABC + Nangate45 synthesis (identical command to run_demo.py) and parse profile."""
+    """Run Yosys + ABC + Nangate45 synthesis and parse profile (`full_sta` or legacy `demo`)."""
     yosys_bin = tools.get("YOSYS_BIN")
     lib_file = tools.get("LIB_FILE")
     if not yosys_bin or not lib_file:
@@ -138,13 +415,36 @@ def synthesize_and_profile(
     os.makedirs(work_dir, exist_ok=True)
     rtl_p = tools.posix_path(os.path.abspath(rtl_file))
     lib_p = tools.posix_path(os.path.abspath(lib_file))
-    ys_cmd = (
-        f"read_verilog -sv {rtl_p}; "
-        f"read_liberty -lib {lib_p}; "
-        f"hierarchy -top {top}; proc; opt; techmap; opt; "
-        f"abc -liberty {lib_p}; stat -liberty {lib_p}; ltp"
-    )
+    is_full_sta = str(eval_mode or "demo") == "full_sta"
+
+    if is_full_sta:
+        resolved_constr = ensure_constr_file(constr_path)
+        constr_p = tools.posix_path(resolved_constr)
+        ys_cmd = (
+            f"read_verilog -sv {rtl_p}; "
+            f"read_liberty -lib {lib_p}; "
+            f"synth -top {top} -flatten; "
+            f"dfflibmap -liberty {lib_p}; "
+            f"abc -liberty {lib_p} -constr {constr_p}; "
+            f"opt_clean; stat -liberty {lib_p}; ltp"
+        )
+    else:
+        ys_cmd = (
+            f"read_verilog -sv {rtl_p}; "
+            f"read_liberty -lib {lib_p}; "
+            f"hierarchy -top {top}; proc; opt; techmap; opt; "
+            f"abc -liberty {lib_p}; stat -liberty {lib_p}; ltp"
+        )
     log_path = os.path.join(work_dir, f"score_{tag}.log")
+    # ABC writes transient scripts/blif files under TEMP/TMP.  Concurrent
+    # processes sharing the system-wide directory can observe each other's
+    # half-written state ("Directive outside a model"), so every profiling
+    # invocation gets a private directory under its own run work_dir.
+    yosys_tmp = os.path.abspath(os.path.join(work_dir, "_yosys_tmp"))
+    os.makedirs(yosys_tmp, exist_ok=True)
+    child_env = tools.yosys_env(yosys_bin)
+    child_env["TEMP"] = yosys_tmp
+    child_env["TMP"] = yosys_tmp
     try:
         proc = subprocess.run(
             [yosys_bin, "-p", ys_cmd],
@@ -153,7 +453,7 @@ def synthesize_and_profile(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=tools.yosys_env(yosys_bin),
+            env=child_env,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -187,39 +487,81 @@ def synthesize_and_profile(
             "log_path": log_path,
         }
 
+    rtl_source = open(rtl_file, encoding="utf-8", errors="replace").read()
+    timing = _parse_abc_timing(proc.stdout, rtl_source=rtl_source) if is_full_sta else _empty_timing()
+    if is_full_sta and timing["delay_ps"] is None:
+        return {
+            "ok": False,
+            "error": f"full_sta synthesis succeeded but failed to parse ABC Delay (ps) from {log_path}",
+            "log_path": log_path,
+        }
+
     area = float(areas[-1])
     seq_area = float(seq_matches[-1][0]) if seq_matches else 0.0
     seq_pct = (seq_area / area * 100.0) if area > 0 else 0.0
     comb_area = max(0.0, area - seq_area)
 
-    rtl_source = open(rtl_file, encoding="utf-8", errors="replace").read()
     circuit_type = _detect_circuit_type(rtl_source, seq_area)
     top_cells = _parse_stat_cells(proc.stdout)
 
     # Compact, high-signal summary for LLM prompt
-    if seq_area > 0.0:
-        area_line = (
-            f"- 总芯片面积 (Chip area): {area:.3f} µm²"
-            f"（组合逻辑: {comb_area:.3f} µm², 时序寄存器: {seq_area:.3f} µm² / {seq_pct:.1f}%）"
-        )
-    elif circuit_type == "seq":
-        area_line = (
-            f"- 总芯片面积 (Chip area): {area:.3f} µm²"
-            f"（标准单元映射面积；未做 dfflibmap，主要反映组合数据通路与控制/译码逻辑面积）"
-        )
+    if is_full_sta:
+        if seq_area > 0.0:
+            area_line = (
+                f"- 完整芯片面积 (Chip area, 含 dfflibmap 寄存器): {area:.3f} µm²"
+                f"（组合 {comb_area:.3f} µm²，寄存器 {seq_area:.3f} µm² / seq_area={seq_pct:.1f}%）"
+            )
+        else:
+            area_line = (
+                f"- 完整芯片面积 (Chip area, 含 dfflibmap 寄存器): {area:.3f} µm²"
+                f"（纯组合，seq_area=0.000 µm² / 0.0%）"
+            )
+        summary_lines = [
+            area_line,
+            (
+                f"- ABC Liberty 静态时序 delay_ps: {float(timing['delay_ps']):.2f} ps"
+                f"（硬护栏 <= 基线；驱动/负载 INV_X1 / 10 fF / WireLoad={timing['wireload'] or 'none'}；"
+                f"分区数={timing['n_timing_partitions']}）"
+            ),
+            f"- 最长拓扑路径 ltp: {depth}（仅作级数参考，不作时序护栏）",
+        ]
+        if top_cells:
+            top_parts: list[str] = []
+            for name, cnt, ca in top_cells[:5]:
+                share = (ca / area * 100.0) if area > 0 else 0.0
+                tag = _cell_tags(name)
+                top_parts.append(f"{name}×{cnt} {ca:.2f}µm²({share:.1f}%){tag}")
+            summary_lines.append(
+                f"- 面积 Top-{min(5, len(top_cells))} 标准单元（[慢复合门]/[DFF/寄存器]标注）: "
+                + ", ".join(top_parts)
+            )
+        if timing["crit_path_summary"]:
+            summary_lines.append("- ABC stime -p 关键路径画像:")
+            summary_lines.extend("  " + ln for ln in timing["crit_path_summary"].splitlines())
     else:
-        area_line = f"- 总芯片面积 (Chip area): {area:.3f} µm²（纯组合逻辑标准单元面积）"
+        if seq_area > 0.0:
+            area_line = (
+                f"- 总芯片面积 (Chip area): {area:.3f} µm²"
+                f"（组合逻辑: {comb_area:.3f} µm², 时序寄存器: {seq_area:.3f} µm² / {seq_pct:.1f}%）"
+            )
+        elif circuit_type == "seq":
+            area_line = (
+                f"- 总芯片面积 (Chip area): {area:.3f} µm²"
+                f"（标准单元映射面积；未做 dfflibmap，主要反映组合数据通路与控制/译码逻辑面积）"
+            )
+        else:
+            area_line = f"- 总芯片面积 (Chip area): {area:.3f} µm²（纯组合逻辑标准单元面积）"
+        summary_lines = [
+            area_line,
+            f"- 最长拓扑路径深度 (ltp): {depth}",
+        ]
 
-    summary_lines = [
-        area_line,
-        f"- 最长拓扑路径深度 (ltp): {depth}",
-    ]
-    if top_cells:
+    if top_cells and not is_full_sta:
         top_str = ", ".join(
             f"{name} x{cnt} ({ca:.1f}µm²)" for name, cnt, ca in top_cells[:8]
         )
         summary_lines.append(f"- 面积占比最高的标准单元 (Top-{min(8, len(top_cells))}): {top_str}")
-    if ltp_steps:
+    if ltp_steps and not is_full_sta:
         if len(ltp_steps) <= 6:
             path_preview = " -> ".join(ltp_steps)
         else:
@@ -228,10 +570,26 @@ def synthesize_and_profile(
 
     return {
         "ok": True,
+        "eval_mode": "full_sta" if is_full_sta else "demo",
         "area": area,
         "seq_area": seq_area,
         "seq_pct": seq_pct,
         "depth": depth,
+        "delay_ps": timing["delay_ps"],
+        "n_timing_partitions": timing["n_timing_partitions"],
+        "wireload": timing["wireload"],
+        "crit_path_summary": timing["crit_path_summary"],
+        "crit_start": timing["crit_start"],
+        "crit_end": timing["crit_end"],
+        "unknown_cells": timing["unknown_cells"],
+        "crit_stages": timing.get("crit_stages", 0),
+        "crit_max_fanout": timing.get("crit_max_fanout", 0),
+        "crit_max_fanout_gate": timing.get("crit_max_fanout_gate", ""),
+        "crit_slow_gates": timing.get("crit_slow_gates", {}),
+        "crit_path_gate_top": timing.get("crit_path_gate_top", []),
+        "crit_delay_hotspots": timing.get("crit_delay_hotspots", []),
+        "crit_start_lines": timing.get("crit_start_lines", []),
+        "crit_end_lines": timing.get("crit_end_lines", []),
         "circuit_type": circuit_type,
         "top_cells": top_cells[:10],
         "all_cells": top_cells,
@@ -274,6 +632,13 @@ def check_equivalence(
     child_env = os.environ.copy()
     child_env["IVERILOG_BIN"] = iverilog_bin
     child_env["VVP_BIN"] = vvp_bin
+    # The equivalence child can invoke Yosys/ABC itself.  Isolate its
+    # TEMP/TMP as well so concurrent verifications cannot contaminate one
+    # another through the shared system temporary directory.
+    equiv_tmp = os.path.abspath(os.path.join(equiv_dir, "_yosys_tmp"))
+    os.makedirs(equiv_tmp, exist_ok=True)
+    child_env["TEMP"] = equiv_tmp
+    child_env["TMP"] = equiv_tmp
 
     cmd = [
         sys.executable,
@@ -380,15 +745,43 @@ def is_better_candidate(
     best_depth: int,
     base_depth: int,
     base_area: float | None = None,
+    *,
+    eval_mode: str = "demo",
+    cand_delay_ps: float | None = None,
+    best_delay_ps: float | None = None,
+    base_delay_ps: float | None = None,
 ) -> tuple[bool, str]:
-    """Check whether a verified candidate beats the current best while obeying depth guardrail.
+    """Check whether a verified candidate beats the current best while obeying timing guardrail.
 
-    When base_area is supplied, a candidate must stay strictly below the original
-    baseline area.  Once the current best is already a legal improvement, an area
-    gain that regresses depth is accepted only when its relative area drop
-    outweighs the relative depth increase with the course weight ratio
-    (0.5 area / 0.3 delay -> area_drop_pct > 0.6 * depth_inc_pct).
+    In `full_sta` mode, the timing guardrail is ABC Liberty `delay_ps <= base_delay_ps`
+    (with 0.5/0.3 area-vs-delay trade among already-legal improvements).
+    In legacy `demo` mode, the guardrail is `ltp <= base_depth`.
     """
+    if eval_mode == "full_sta" and cand_delay_ps is not None and base_delay_ps is not None:
+        if cand_delay_ps > base_delay_ps + 1e-6:
+            return False, f"delay_exceeds_baseline ({cand_delay_ps:.2f} > {base_delay_ps:.2f} ps)"
+        if base_area is not None and not (cand_area < base_area - 1e-6):
+            return False, "area_not_below_baseline"
+        if cand_area < best_area - 1e-6:
+            if base_area is not None and best_delay_ps is not None:
+                best_already_improved = not (
+                    best_area >= base_area - 1e-6 and best_delay_ps >= base_delay_ps - 1e-6
+                )
+                if best_already_improved and best_delay_ps + 1e-6 < cand_delay_ps <= base_delay_ps + 1e-6:
+                    area_drop_pct = (best_area - cand_area) / best_area if best_area > 0 else 0.0
+                    delay_inc_pct = (cand_delay_ps - best_delay_ps) / max(1.0, best_delay_ps)
+                    if not (area_drop_pct > 0.6 * delay_inc_pct):
+                        return False, "delay_regression_outweighs_area_gain"
+            return True, "area_improved"
+        if (
+            cand_area <= best_area * 1.005
+            and (base_area is None or cand_area < base_area - 1e-6)
+            and best_delay_ps is not None
+            and cand_delay_ps < best_delay_ps - 0.05
+        ):
+            return True, "delay_improved"
+        return False, "no_improvement"
+
     if cand_depth > base_depth:
         return False, f"depth_exceeds_baseline ({cand_depth} > {base_depth})"
     if base_area is not None and not (cand_area < base_area):
@@ -417,8 +810,29 @@ def is_near_best_candidate(
     near_best_area: float | None,
     near_best_depth: int | None,
     depth_margin: int = NEAR_BEST_DEPTH_MARGIN,
+    *,
+    eval_mode: str = "demo",
+    cand_delay_ps: float | None = None,
+    base_delay_ps: float | None = None,
+    near_best_delay_ps: float | None = None,
+    delay_margin_ratio: float = 0.20,
 ) -> tuple[bool, str]:
-    """Check whether a verified candidate merits Pareto caching for targeted depth_fix."""
+    """Check whether a verified candidate merits Pareto caching for targeted timing/depth fix."""
+    if eval_mode == "full_sta" and cand_delay_ps is not None and base_delay_ps is not None:
+        if cand_delay_ps <= base_delay_ps + 1e-6 or cand_delay_ps > base_delay_ps * (1.0 + delay_margin_ratio):
+            return False, "delay_out_of_near_window"
+        if cand_area >= best_area * 0.995:
+            return False, "area_not_better_enough"
+        if near_best_area is None or near_best_delay_ps is None:
+            return True, "first_near_best"
+        if cand_delay_ps < near_best_delay_ps - 0.05 and cand_area <= near_best_area * 1.03:
+            return True, "near_delay_improved"
+        if cand_area < near_best_area - 1e-6 and cand_delay_ps <= near_best_delay_ps + 1e-6:
+            return True, "near_area_improved"
+        if cand_area < near_best_area * 0.95:
+            return True, "near_area_breakthrough"
+        return False, "near_no_improvement"
+
     if cand_depth <= base_depth or cand_depth > base_depth + depth_margin:
         return False, "depth_out_of_near_window"
     if cand_area >= best_area * 0.995:

@@ -83,7 +83,7 @@ def main() -> None:
                     help="显式启用可选慢速 ABC 配方 xsafe-deepsyn（默认关闭；仅影响 0-Token 本地引擎）")
     ap.add_argument("--experience-db", default=None,
                     help="跨电路经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
-    ap.add_argument("--skill-mode", default="always", choices=["off", "always", "on_stall"],
+    ap.add_argument("--skill-mode", default="off", choices=["off", "always", "on_stall"],
                     help="技能库注入模式：off=禁用 / always=每轮注入 / on_stall=仅停滞后的后续轮注入")
     ap.add_argument("--tb-file", default="", help="手动指定 testbench 路径（仅单用例有效）")
     ap.add_argument("--env-file", default=os.path.join(SCRIPT_DIR, ".env"), help=".env 配置文件路径")
@@ -96,13 +96,17 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=0.2, help="LLM 采样温度（默认 0.2）")
     ap.add_argument("--llm-timeout", type=int, default=300, help="单次 LLM 超时秒数")
     ap.add_argument("--eda-timeout", type=int, default=120, help="单次 Yosys/仿真超时秒数")
-    ap.add_argument("--exp-tag", default="v4e_main", help="实验标签（写入 results.csv）")
-    ap.add_argument("--strategy", default="langgraph_v4",
-                    help="策略名（写入 results.csv；langgraph_v1/v2/v3/v4 可用于消融对比）")
+    ap.add_argument("--eval-mode", default=None, choices=["full_sta", "demo"],
+                    help="综合与评估口径：full_sta=完整面积(含dfflibmap寄存器)+ABC Liberty STA(ps，全项目默认) / demo=历史简化口径")
+    ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径（默认 experiments/abc_delay/constraints.constr）")
+    ap.add_argument("--csv-path", default="", help="自定义台账 CSV 路径（full_sta 默认写 experiments/results_sta.csv，demo 默认写 experiments/results.csv）")
+    ap.add_argument("--exp-tag", default="sta_main", help="实验标签（写入对应口径台账 CSV）")
+    ap.add_argument("--strategy", default="langgraph_sta",
+                    help="策略名（默认 langgraph_sta；兼容 langgraph_v1/v2/v3/v4）")
     ap.add_argument("--mock", default="",
                     choices=["", "normal", "syntax_repair", "equiv_repair", "degrade_rollback", "depth_fix", "portfolio"],
                     help="零成本 Mock 测试模式")
-    ap.add_argument("--no-csv", action="store_true", help="不追加写入 experiments/results.csv")
+    ap.add_argument("--no-csv", action="store_true", help="不追加写入实验台账 CSV")
     ap.add_argument("--export-graph", default="", help="仅导出 LangGraph Mermaid 图到指定路径并退出")
     args = ap.parse_args()
 
@@ -133,6 +137,12 @@ def main() -> None:
         resolved_exp_db = args.experience_db
     else:
         resolved_exp_db = default_exp_db if os.path.isfile(default_exp_db) else ""
+
+    eval_mode = args.eval_mode if args.eval_mode is not None else ("demo" if args.mock else "full_sta")
+    constr_path = os.path.abspath(args.constr) if args.constr else ""
+    csv_path = os.path.abspath(args.csv_path) if args.csv_path else (
+        report.STA_CSV_PATH if eval_mode == "full_sta" else report.DEFAULT_CSV_PATH
+    )
 
     for case_name, rtl_path in targets:
         if not os.path.isfile(rtl_path):
@@ -177,6 +187,9 @@ def main() -> None:
             "experience_db": resolved_exp_db,
             "skill_mode": args.skill_mode,
             "record_csv": not args.no_csv,
+            "eval_mode": eval_mode,
+            "constr_path": constr_path,
+            "csv_path": csv_path,
             "start_time": time.time(),
         }
 

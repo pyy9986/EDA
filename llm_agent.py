@@ -349,6 +349,8 @@ def run_v4e_pipeline(args) -> None:
         exp_db = default_db if os.path.isfile(default_db) else ""
 
     case_name = os.path.basename(os.path.dirname(baseline_path)) or args.top or "design"
+    eval_mode = getattr(args, "eval_mode", "full_sta") or "full_sta"
+    constr_path = os.path.abspath(args.constr) if getattr(args, "constr", "") else ""
     init_state = {
         "case_name": case_name,
         "baseline_path": baseline_path,
@@ -360,8 +362,8 @@ def run_v4e_pipeline(args) -> None:
         "env_file": args.env_file,
         "backend": args.backend,
         "model_override": getattr(args, "model", "") or os.environ.get("LLM_MODEL", ""),
-        "exp_tag": "demo_v6_core",
-        "strategy": "langgraph_v4",
+        "exp_tag": "demo_sta" if eval_mode == "full_sta" else "demo_legacy",
+        "strategy": "langgraph_sta" if eval_mode == "full_sta" else "langgraph_v4",
         "max_rounds": int(args.max_rounds),
         "max_repairs": int(args.max_repairs),
         "patience": 2,
@@ -379,12 +381,14 @@ def run_v4e_pipeline(args) -> None:
         "experience_db": exp_db,
         "skill_mode": "always",
         "record_csv": False,
+        "eval_mode": eval_mode,
+        "constr_path": constr_path,
         "start_time": time.time(),
     }
 
     log(
-        f"启动主流程优化引擎 v6_core "
-        f"(local_mode={args.local_mode}, max_rounds={args.max_rounds}, max_repairs={args.max_repairs}, "
+        f"启动主流程优化引擎 (eval_mode={eval_mode}, "
+        f"local_mode={args.local_mode}, max_rounds={args.max_rounds}, max_repairs={args.max_repairs}, "
         f"equiv_tb={equiv_tb_mode}, skills={'on' if exp_db else 'off'}) ..."
     )
     final_state = opt_graph.run_single_case(init_state)
@@ -412,9 +416,14 @@ def run_v4e_pipeline(args) -> None:
     ba = float(final_state.get("base_area") or 0.0)
     oa = float(final_state.get("best_area") or 0.0)
     pct = ((oa - ba) / ba * 100.0) if ba > 0 else 0.0
+    d_info = ""
+    if eval_mode == "full_sta" and final_state.get("base_delay_ps") is not None:
+        bd_ps = float(final_state["base_delay_ps"])
+        od_ps = float(final_state.get("best_delay_ps") if final_state.get("best_delay_ps") is not None else bd_ps)
+        d_info = f", delay {bd_ps:.2f}->{od_ps:.2f}ps"
     log(
-        f"v6_core 完成: accepted={final_state.get('accepted')}, "
-        f"area {ba:.3f}->{oa:.3f} ({pct:+.2f}%), "
+        f"主流程完成 ({eval_mode}): accepted={final_state.get('accepted')}, "
+        f"area {ba:.3f}->{oa:.3f} ({pct:+.2f}%){d_info}, "
         f"ltp {final_state.get('base_depth')}->{final_state.get('best_depth')}, "
         f"tokens={final_state.get('total_tokens', 0)}"
     )
@@ -441,6 +450,9 @@ def main():
     ap.add_argument("--max-repairs", type=int, default=1, help="单轮最大自修复次数（默认 1）")
     ap.add_argument("--experience-db", default=None,
                     help="经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
+    ap.add_argument("--eval-mode", default="full_sta", choices=["full_sta", "demo"],
+                    help="综合与评估口径：full_sta=完整面积+ABC Liberty STA(默认) / demo=历史简化口径")
+    ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径")
     ap.add_argument("--equiv-tb", default="", help="等价验证激励模式（默认读 EQUIV_TB 或 file）")
     ap.add_argument("--mock", default="", help="零成本 Mock 测试模式")
     args = ap.parse_args()

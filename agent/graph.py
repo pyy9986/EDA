@@ -18,6 +18,11 @@ from agent.state import OptState
 _BLOATED_WIRE_RE = re.compile(r"\bwire\s+_\d+_")
 
 
+def _is_v4_plus(strategy: str) -> bool:
+    """Return True for modern guardrailed strategies (`langgraph_v4`, `langgraph_sta`, etc.)."""
+    return str(strategy or "") not in ("langgraph_v1", "langgraph_v2", "langgraph_v3")
+
+
 def _is_bloated_netlist(cand_rtl: str, baseline_rtl: str) -> bool:
     """Detect flattened Yosys gate-level netlists so we don't blow up LLM context."""
     if not cand_rtl:
@@ -80,6 +85,29 @@ def _log(msg: str) -> None:
     print(f"[agent] {msg}", flush=True)
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    """Read an optional ablation switch from the environment."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def _ares_fast_stop_enabled() -> bool:
+    """ARES saturation/zero-gain fast stop; opt out with OPTI_ARES_FAST_STOP=0."""
+    return _env_flag("OPTI_ARES_FAST_STOP", True)
+
+
+def _pending_stall_skill_escalation(state: OptState) -> bool:
+    """Keep one R2 slot when on_stall is waiting to inject a library after R1."""
+    return (
+        str(state.get("skill_mode", "")) == "on_stall"
+        and bool(state.get("experience_db"))
+        and int(state.get("round_idx", 1)) == 1
+        and int(state.get("max_rounds", 1)) > 1
+    )
+
+
 def analyze_node(state: OptState) -> dict[str, Any]:
     """Node 1: Synthesize baseline RTL, extract compact circuit profile, initialize Best-so-far."""
     baseline_path = os.path.abspath(state["baseline_path"])
@@ -93,12 +121,16 @@ def analyze_node(state: OptState) -> dict[str, Any]:
     os.makedirs(os.path.abspath(state["outdir"]), exist_ok=True)
 
     _log(f"[{state.get('case_name', top)}] Analyze baseline ({top}) ...")
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
     prof = eda.synthesize_and_profile(
         baseline_path,
         top,
         work_dir,
         tag="baseline",
         timeout=int(state.get("eda_timeout", 120)),
+        eval_mode=eval_mode,
+        constr_path=constr_path,
     )
     if not prof["ok"]:
         raise RuntimeError(f"基线 RTL 综合失败: {prof['error']}")
@@ -117,14 +149,19 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         ltp_steps=prof.get("ltp_steps", []),
     )
 
+    delay_log = f", delay={prof['delay_ps']:.2f}ps" if prof.get("delay_ps") is not None else ""
     _log(
-        f"[{state.get('case_name', top)}] Baseline: type={prof['circuit_type']}, "
-        f"area={prof['area']:.3f}, ltp={prof['depth']}, tags={cls['tags']}"
+        f"[{state.get('case_name', top)}] Baseline ({eval_mode}): type={prof['circuit_type']}, "
+        f"area={prof['area']:.3f} (seq={prof['seq_area']:.2f}){delay_log}, "
+        f"ltp={prof['depth']}, tags={cls['tags']}"
     )
 
     best_rtl = baseline_rtl
     best_area = prof["area"]
+    best_seq_area = prof["seq_area"]
     best_depth = prof["depth"]
+    best_delay_ps = prof.get("delay_ps")
+    best_crit_path = prof.get("crit_path_summary", "")
     best_summary = prof["summary"]
     best_round = 0
     best_equiv = "BASELINE"
@@ -138,8 +175,11 @@ def analyze_node(state: OptState) -> dict[str, Any]:
     local_mode = state.get("local_mode", "none")
     if local_mode in ("src", "rtlil", "abc", "full"):
         _log(f"[{state.get('case_name', top)}] Running 0-token local cross-layer opt (mode={local_mode}) ...")
+        loc_state = dict(state)
+        loc_state["eval_mode"] = eval_mode
+        loc_state["constr_path"] = constr_path
         loc = local_opt.run_local_cross_layer(
-            state=dict(state),
+            state=loc_state,
             base_prof=prof,
             baseline_rtl=baseline_rtl,
             top=top,
@@ -150,7 +190,10 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         if loc.get("accepted"):
             best_rtl = loc["rtl"]
             best_area = float(loc["area"])
+            best_seq_area = float(loc.get("seq_area", best_seq_area))
             best_depth = int(loc["depth"])
+            best_delay_ps = loc.get("delay_ps")
+            best_crit_path = loc.get("crit_path_summary", "")
             best_summary = loc["summary"]
             best_round = 0
             best_equiv = loc["equiv"]
@@ -158,9 +201,10 @@ def analyze_node(state: OptState) -> dict[str, Any]:
             accepted = True
             seen.append(_struct_digest(best_rtl))
             pct = ((best_area - prof["area"]) / prof["area"] * 100.0) if prof["area"] > 0 else 0.0
+            d_str = f", delay={best_delay_ps:.2f}ps" if best_delay_ps is not None else ""
             _log(
                 f"[{state.get('case_name', top)}] Local {local_mode} BEST: "
-                f"area={best_area:.3f} ({pct:+.2f}%), ltp={best_depth} (wins={loc['win_labels']})"
+                f"area={best_area:.3f} ({pct:+.2f}%){d_str}, ltp={best_depth} (wins={loc['win_labels']})"
             )
         else:
             _log(f"[{state.get('case_name', top)}] Local {local_mode}: no better candidate found")
@@ -169,6 +213,8 @@ def analyze_node(state: OptState) -> dict[str, Any]:
             stop_reason = f"local_only ({local_mode})"
 
     return {
+        "eval_mode": eval_mode,
+        "constr_path": constr_path,
         "top": top,
         "tb_file": tb_file,
         "baseline_rtl": baseline_rtl,
@@ -176,6 +222,8 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "base_area": prof["area"],
         "base_seq_area": prof["seq_area"],
         "base_depth": prof["depth"],
+        "base_delay_ps": prof.get("delay_ps"),
+        "base_crit_path": prof.get("crit_path_summary", ""),
         "base_summary": prof["summary"],
         "archetype_tags": cls["tags"],
         "archetype_reasons": cls["reasons"],
@@ -186,9 +234,14 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "action_mode": "init",
         "best_rtl": best_rtl,
         "best_area": best_area,
+        "best_seq_area": best_seq_area,
         "best_depth": best_depth,
+        "best_delay_ps": best_delay_ps,
+        "best_crit_path": best_crit_path,
         "best_summary": best_summary,
         "candidate_ltp_steps": [],
+        "candidate_delay_ps": None,
+        "candidate_crit_path": "",
         "best_round": best_round,
         "best_equiv": best_equiv,
         "best_equiv_evidence": best_equiv_evidence,
@@ -199,6 +252,8 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "near_best_rtl": "",
         "near_best_area": 0.0,
         "near_best_depth": 0,
+        "near_best_delay_ps": None,
+        "near_best_crit_path": "",
         "near_best_summary": "",
         "near_best_round": 0,
         "near_best_ltp_steps": [],
@@ -308,12 +363,24 @@ def _equiv_port_pass_rate(item: dict[str, Any]) -> float | None:
 
 
 def _portfolio_rank(
-    item: dict[str, Any], base_depth: int, both_equiv_fail: bool = True
+    item: dict[str, Any],
+    base_depth: int,
+    both_equiv_fail: bool = True,
+    *,
+    eval_mode: str = "demo",
+    base_delay_ps: float | None = None,
 ) -> tuple[Any, ...]:
     """Lower tuple is better."""
     if item["verified_ok"]:
         area = float(item["area"])
         depth = int(item["depth"])
+        d_ps = item.get("delay_ps")
+        if eval_mode == "full_sta" and d_ps is not None and base_delay_ps is not None:
+            if float(d_ps) <= base_delay_ps + 1e-6:
+                return (0, area, float(d_ps))
+            if float(d_ps) <= base_delay_ps * 1.20:
+                return (1, area, float(d_ps))
+            return (2, area, float(d_ps))
         if depth <= base_depth:
             return (0, area, depth)
         if depth <= base_depth + eda.NEAR_BEST_DEPTH_MARGIN:
@@ -332,8 +399,10 @@ def _portfolio_rank(
 
 def _ppa_fingerprint(prof: dict[str, Any]) -> tuple[Any, ...]:
     cells = prof.get("all_cells", prof.get("top_cells", [])) or []
+    d_ps = prof.get("delay_ps")
     return (
         round(float(prof["area"]), 3),
+        round(float(d_ps), 2) if d_ps is not None else -1.0,
         int(prof["depth"]),
         tuple((str(n), int(c), round(float(a), 3)) for n, c, a in cells),
     )
@@ -347,6 +416,9 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     rep_idx = int(state.get("repair_idx", 0))
     base_depth = int(state.get("base_depth", 0))
     base_area = float(state.get("base_area", 0.0))
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
+    base_delay_ps = state.get("base_delay_ps")
 
     branches = _portfolio_branches(str(state.get("circuit_type", "comb")))
     results: list[dict[str, Any]] = []
@@ -490,7 +562,9 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             state["top"],
             state["work_dir"],
             tag=btag,
-            timeout=min(2, int(state.get("eda_timeout", 120))),
+            timeout=min(4 if eval_mode == "full_sta" else 2, int(state.get("eda_timeout", 120))),
+            eval_mode=eval_mode,
+            constr_path=constr_path,
         )
         if not prof["ok"]:
             results.append({
@@ -552,11 +626,15 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         is_better, b_reason = eda.is_better_candidate(
             prof["area"], prof["depth"], float(state.get("best_area", base_area)),
             int(state.get("best_depth", base_depth)), base_depth, base_area=base_area,
+            eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
+            best_delay_ps=state.get("best_delay_ps"), base_delay_ps=base_delay_ps,
         )
         is_near, near_reason = eda.is_near_best_candidate(
             prof["area"], prof["depth"], float(state.get("best_area", base_area)), base_depth,
             float(state.get("near_best_area")) if state.get("near_best_rtl") else None,
             int(state.get("near_best_depth")) if state.get("near_best_rtl") else None,
+            eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
+            base_delay_ps=base_delay_ps, near_best_delay_ps=state.get("near_best_delay_ps"),
         )
         if not is_better and not is_near:
             _log(
@@ -624,6 +702,8 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             "area": prof["area"],
             "seq_area": prof["seq_area"],
             "depth": prof["depth"],
+            "delay_ps": prof.get("delay_ps"),
+            "crit_path_summary": prof.get("crit_path_summary", ""),
             "summary": prof["summary"],
             "equiv_status": eq["status"],
             "equiv_log": eq["log_path"],
@@ -645,7 +725,11 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     if both_equiv_fail and not all(_equiv_port_pass_rate(it) is not None for it in results):
         both_equiv_fail = False
     ranked = sorted(
-        results, key=lambda it: _portfolio_rank(it, base_depth, both_equiv_fail=both_equiv_fail)
+        results,
+        key=lambda it: _portfolio_rank(
+            it, base_depth, both_equiv_fail=both_equiv_fail,
+            eval_mode=eval_mode, base_delay_ps=base_delay_ps,
+        ),
     )
     winner = ranked[0]
     history = list(state.get("history", []))
@@ -661,6 +745,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             "mode": loser["mode_tag"],
             "area": loser["area"],
             "depth": loser["depth"],
+            "delay_ps": loser.get("delay_ps"),
             "status": loser["status"],
             "tokens": loser["tokens"],
             "note": note,
@@ -697,6 +782,8 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         out["candidate_seq_area"] = float(winner["seq_area"])
     if winner["depth"] is not None:
         out["candidate_depth"] = int(winner["depth"])
+    out["candidate_delay_ps"] = winner.get("delay_ps")
+    out["candidate_crit_path"] = winner.get("crit_path_summary", "")
     if winner["summary"]:
         out["candidate_summary"] = winner["summary"]
     out["candidate_ltp_steps"] = winner.get("ltp_steps", [])
@@ -789,7 +876,7 @@ def optimize_node(state: OptState) -> dict[str, Any]:
         digest = _struct_digest(code)
         # In v4, block verbatim baseline copies during repair or identical reruns
         if (
-            state.get("strategy") == "langgraph_v4"
+            _is_v4_plus(state.get("strategy", ""))
             and mode == "repair"
             and digest == _struct_digest(state.get("baseline_rtl", ""))
         ):
@@ -797,7 +884,7 @@ def optimize_node(state: OptState) -> dict[str, Any]:
             fail_stage = "duplicate"
             err_msg = "repair 直接抄回了原始基线代码，已拦截并跳过无效验证"
             _log(f"[{case_name}] Blocked verbatim baseline copy on {tag}")
-        elif state.get("strategy") == "langgraph_v4" and digest in seen:
+        elif _is_v4_plus(state.get("strategy", "")) and digest in seen:
             ok = False
             fail_stage = "duplicate"
             err_msg = "候选代码与历史版本结构完全相同，跳过重复验证"
@@ -851,6 +938,10 @@ def verify_node(state: OptState) -> dict[str, Any]:
             "area": area,
             "depth": depth,
             "status": status_label,
+            "failure_slot": (
+                "SYNTH_FAIL" if stage == "synthesis"
+                else ("EQUIV_FAIL" if stage == "equiv" else "")
+            ),
             "tokens": call_tok,
             "note": short_note,
         })
@@ -934,41 +1025,70 @@ def verify_node(state: OptState) -> dict[str, Any]:
         return _fail_update("synthesis", "SYNTH_FAIL", syn_err)
 
     # 3.2 Yosys synthesis + PPA profiling
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
     prof = eda.synthesize_and_profile(
         state["candidate_path"],
         state["top"],
         state["work_dir"],
         tag=tag,
         timeout=int(state.get("eda_timeout", 120)),
+        eval_mode=eval_mode,
+        constr_path=constr_path,
     )
     if not prof["ok"]:
         return _fail_update("synthesis", "SYNTH_FAIL", prof["error"])
 
-    # 3.25 1-second PPA prescreen (v4): skip expensive equiv checks if PPA is clearly worse
-    if state.get("strategy") == "langgraph_v4" and not state.get("mock_mode"):
+    # 3.25 PPA prescreen: skip expensive equiv checks if PPA is clearly worse
+    if _is_v4_plus(state.get("strategy", "")) and not state.get("mock_mode"):
         is_better, b_reason = eda.is_better_candidate(
             prof["area"], prof["depth"],
             float(state["best_area"]), int(state["best_depth"]), int(state["base_depth"]),
             base_area=float(state["base_area"]),
+            eval_mode=eval_mode,
+            cand_delay_ps=prof.get("delay_ps"),
+            best_delay_ps=state.get("best_delay_ps"),
+            base_delay_ps=state.get("base_delay_ps"),
         )
         is_near, _ = eda.is_near_best_candidate(
             prof["area"], prof["depth"],
             float(state["best_area"]), int(state["base_depth"]),
             float(state["near_best_area"]) if state.get("near_best_rtl") else None,
-            int(state["near_best_depth"]) if state.get("near_best_rtl") else None,
+            int(state.get("near_best_depth")) if state.get("near_best_rtl") else None,
+            eval_mode=eval_mode,
+            cand_delay_ps=prof.get("delay_ps"),
+            base_delay_ps=state.get("base_delay_ps"),
+            near_best_delay_ps=state.get("near_best_delay_ps"),
         )
         if not is_better and not is_near:
             _log(
                 f"[{case_name}] {tag} PRESCREEN_SKIP: area={prof['area']:.3f}, "
                 f"ltp={prof['depth']} ({b_reason})"
             )
+            over_ps = None
+            over_pct = None
+            fail_slot = "AREA_NO_GAIN"
+            if (
+                eval_mode == "full_sta"
+                and prof.get("delay_ps") is not None
+                and state.get("base_delay_ps") is not None
+                and float(prof["delay_ps"]) > float(state["base_delay_ps"]) + 1e-6
+            ):
+                fail_slot = "DELAY_PS_OVERRUN"
+                bd = float(state["base_delay_ps"])
+                over_ps = float(prof["delay_ps"]) - bd
+                over_pct = (over_ps / bd * 100.0) if bd > 0 else 0.0
             history.append({
                 "round": r_idx,
                 "repair": rep_idx,
                 "mode": mode,
                 "area": prof["area"],
                 "depth": prof["depth"],
+                "delay_ps": prof.get("delay_ps"),
                 "status": "PRESCREEN_SKIP",
+                "failure_slot": fail_slot,
+                "delay_overrun_ps": over_ps,
+                "delay_overrun_pct": over_pct,
                 "tokens": call_tok,
                 "note": f"预筛跳过验证 ({b_reason})",
             })
@@ -980,6 +1100,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
                 "last_error": b_reason,
                 "candidate_area": prof["area"],
                 "candidate_depth": prof["depth"],
+                "candidate_delay_ps": prof.get("delay_ps"),
                 "history": history,
             }
 
@@ -1020,6 +1141,8 @@ def verify_node(state: OptState) -> dict[str, Any]:
         "candidate_area": prof["area"],
         "candidate_seq_area": prof["seq_area"],
         "candidate_depth": prof["depth"],
+        "candidate_delay_ps": prof.get("delay_ps"),
+        "candidate_crit_path": prof.get("crit_path_summary", ""),
         "candidate_summary": prof["summary"],
         "candidate_ltp_steps": prof.get("ltp_steps", []),
         "equiv_status": eq["status"],
@@ -1052,7 +1175,10 @@ def evaluate_node(
 
     best_rtl = state["best_rtl"]
     best_area = float(state["best_area"])
+    best_seq_area = float(state.get("best_seq_area", state.get("base_seq_area", 0.0)))
     best_depth = int(state["best_depth"])
+    best_delay_ps = state.get("best_delay_ps")
+    best_crit_path = state.get("best_crit_path", "")
     best_summary = state["best_summary"]
     best_round = int(state.get("best_round", 0))
     best_equiv = state.get("best_equiv", "BASELINE")
@@ -1063,10 +1189,14 @@ def evaluate_node(
     compact_best_rtl = state.get("compact_best_rtl", "")
     base_area = float(state["base_area"])
     base_depth = int(state["base_depth"])
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    base_delay_ps = state.get("base_delay_ps")
 
     near_best_rtl = state.get("near_best_rtl", "")
     near_best_area = float(state.get("near_best_area", 0.0))
     near_best_depth = int(state.get("near_best_depth", 0))
+    near_best_delay_ps = state.get("near_best_delay_ps")
+    near_best_crit_path = state.get("near_best_crit_path", "")
     near_best_summary = state.get("near_best_summary", "")
     near_best_round = int(state.get("near_best_round", 0))
     near_best_ltp_steps = list(state.get("near_best_ltp_steps") or [])
@@ -1083,6 +1213,7 @@ def evaluate_node(
         call_tok = max(0, int(state.get("total_tokens", 0)) - prev_tok)
         cand_area = float(state["candidate_area"])
         cand_depth = int(state["candidate_depth"])
+        cand_delay_ps = state.get("candidate_delay_ps")
         better, reason = eda.is_better_candidate(
             cand_area=cand_area,
             cand_depth=cand_depth,
@@ -1090,12 +1221,19 @@ def evaluate_node(
             best_depth=best_depth,
             base_depth=base_depth,
             base_area=base_area,
+            eval_mode=eval_mode,
+            cand_delay_ps=cand_delay_ps,
+            best_delay_ps=best_delay_ps,
+            base_delay_ps=base_delay_ps,
         )
         if better:
             prev_best_area = best_area
             best_rtl = state["candidate_rtl"]
             best_area = cand_area
+            best_seq_area = float(state.get("candidate_seq_area", best_seq_area))
             best_depth = cand_depth
+            best_delay_ps = cand_delay_ps
+            best_crit_path = state.get("candidate_crit_path", "")
             best_summary = state["candidate_summary"]
             best_round = r_idx
             best_equiv = state.get("equiv_status", "PASS")
@@ -1113,25 +1251,30 @@ def evaluate_node(
                 f"[{case_name}] Round {r_idx} NEW BEST: "
                 f"area={best_area:.3f} (base {base_area:.3f}), ltp={best_depth}"
             )
-            if strategy == "langgraph_v4" and not _is_bloated_netlist(
+            if _is_v4_plus(strategy) and not _is_bloated_netlist(
                 state["candidate_rtl"], state.get("baseline_rtl", "")
             ):
                 polish_state = dict(state)
                 polish_state["candidate_area"] = cand_area
                 polish_state["candidate_depth"] = cand_depth
+                polish_state["candidate_delay_ps"] = cand_delay_ps
                 polished = local_opt.polish_best_with_xsafe_abc(
                     state["candidate_rtl"], polish_state
                 )
                 if polished:
                     best_rtl = polished["rtl"]
                     best_area = float(polished["area"])
+                    best_seq_area = float(polished.get("seq_area", best_seq_area))
                     best_depth = int(polished["depth"])
+                    best_delay_ps = polished.get("delay_ps")
+                    best_crit_path = polished.get("crit_path_summary", "")
                     best_summary = polished["summary"]
                     best_equiv = polished["equiv_status"]
                     best_equiv_evidence = polished.get("equiv_evidence") or "PASS"
                     compact_best_rtl = state["candidate_rtl"]
                     cand_area = best_area
                     cand_depth = best_depth
+                    cand_delay_ps = best_delay_ps
                     note += (
                         f" + Post-LLM xsafe-ABC polish ({polished['recipe']}): "
                         f"area={best_area:.3f}, ltp={best_depth}"
@@ -1148,6 +1291,8 @@ def evaluate_node(
                 near_best_rtl = ""
                 near_best_area = 0.0
                 near_best_depth = 0
+                near_best_delay_ps = None
+                near_best_crit_path = ""
                 near_best_summary = ""
                 near_best_round = 0
                 near_best_ltp_steps = []
@@ -1170,7 +1315,16 @@ def evaluate_node(
             legal_no_gain = True
             stall_score += 1.0
             pct = ((cand_area - base_area) / base_area * 100.0) if base_area > 0 else 0.0
-            if strategy != "langgraph_v1" and cand_depth > base_depth:
+            over_timing = (
+                (
+                    eval_mode == "full_sta"
+                    and cand_delay_ps is not None
+                    and base_delay_ps is not None
+                    and float(cand_delay_ps) > float(base_delay_ps) + 1e-6
+                )
+                or (eval_mode != "full_sta" and cand_depth > base_depth)
+            )
+            if strategy != "langgraph_v1" and over_timing:
                 is_near, near_reason = eda.is_near_best_candidate(
                     cand_area=cand_area,
                     cand_depth=cand_depth,
@@ -1178,30 +1332,49 @@ def evaluate_node(
                     base_depth=base_depth,
                     near_best_area=near_best_area if near_best_rtl else None,
                     near_best_depth=near_best_depth if near_best_rtl else None,
+                    eval_mode=eval_mode,
+                    cand_delay_ps=cand_delay_ps,
+                    base_delay_ps=base_delay_ps,
+                    near_best_delay_ps=near_best_delay_ps if near_best_rtl else None,
                 )
                 if is_near:
                     near_best_rtl = state["candidate_rtl"]
                     near_best_area = cand_area
                     near_best_depth = cand_depth
+                    near_best_delay_ps = cand_delay_ps
+                    near_best_crit_path = state.get("candidate_crit_path", "")
                     near_best_summary = state["candidate_summary"]
                     near_best_round = r_idx
                     near_best_ltp_steps = list(candidate_ltp_steps)
                     near_best_updated = True
-                    note = (
-                        f"面积已降 {pct:+.1f}% 但 ltp={cand_depth}>{base_depth}，"
-                        f"已缓存为 near_best ({near_reason})"
-                    )
-                    _log(
-                        f"[{case_name}] Round {r_idx} NEAR BEST cached ({near_reason}): "
-                        f"area={cand_area:.3f} ({pct:+.1f}%), ltp={cand_depth}>{base_depth}"
-                    )
+                    if eval_mode == "full_sta" and cand_delay_ps is not None and base_delay_ps is not None:
+                        note = (
+                            f"面积已降 {pct:+.1f}% 但 delay={float(cand_delay_ps):.2f}>{float(base_delay_ps):.2f}ps，"
+                            f"已缓存为 near_best ({near_reason})"
+                        )
+                        _log(
+                            f"[{case_name}] Round {r_idx} NEAR BEST cached ({near_reason}): "
+                            f"area={cand_area:.3f} ({pct:+.1f}%), delay={float(cand_delay_ps):.2f}>{float(base_delay_ps):.2f}ps"
+                        )
+                    else:
+                        note = (
+                            f"面积已降 {pct:+.1f}% 但 ltp={cand_depth}>{base_depth}，"
+                            f"已缓存为 near_best ({near_reason})"
+                        )
+                        _log(
+                            f"[{case_name}] Round {r_idx} NEAR BEST cached ({near_reason}): "
+                            f"area={cand_area:.3f} ({pct:+.1f}%), ltp={cand_depth}>{base_depth}"
+                        )
                     # Post-LLM zero-token ABC level/balance rescue for near_best!
-                    if strategy == "langgraph_v4":
+                    if _is_v4_plus(strategy):
                         rescued = local_opt.rescue_near_best_with_abc(state["candidate_rtl"], dict(state))
                         if rescued:
                             best_rtl = rescued["rtl"]
                             best_area = float(rescued["area"])
+                            best_seq_area = float(rescued.get("seq_area", best_seq_area))
                             best_depth = int(rescued["depth"])
+                            best_delay_ps = rescued.get("delay_ps")
+                            best_crit_path = rescued.get("crit_path_summary", "")
                             best_summary = rescued["summary"]
                             best_round = r_idx
                             best_equiv = rescued["equiv_status"]
@@ -1212,6 +1385,8 @@ def evaluate_node(
                             compact_best_rtl = ""
                             near_best_updated = False
                             near_best_rtl = ""
+                            near_best_delay_ps = None
+                            near_best_crit_path = ""
                             near_best_ltp_steps = []
                             note = (
                                 f"POST-ABC救活 {rescued['recipe']}! "
@@ -1234,9 +1409,25 @@ def evaluate_node(
                                     dd,
                                 )
                 else:
-                    note = (
-                        f"拒绝: 面积 {pct:+.1f}% 且 ltp={cand_depth}>{base_depth} ({near_reason})"
-                    )
+                    if (
+                        eval_mode == "full_sta"
+                        and cand_delay_ps is not None
+                        and base_delay_ps is not None
+                    ):
+                        over_ps = float(cand_delay_ps) - float(base_delay_ps)
+                        over_pct = (
+                            over_ps / float(base_delay_ps) * 100.0
+                            if float(base_delay_ps) > 0 else 0.0
+                        )
+                        note = (
+                            f"拒绝: 面积 {pct:+.1f}% 且 delay={float(cand_delay_ps):.2f}"
+                            f">{float(base_delay_ps):.2f} ps（超基线 +{over_ps:.2f} ps / +{over_pct:.1f}%），"
+                            f"{near_reason}"
+                        )
+                    else:
+                        note = (
+                            f"拒绝: 面积 {pct:+.1f}% 且 ltp={cand_depth}>{base_depth} ({near_reason})"
+                        )
                     _log(f"[{case_name}] Round {r_idx} no improvement: {reason} / {near_reason} (streak={streak})")
             elif abs(cand_area - best_area) < 1e-6 and cand_depth == best_depth:
                 note = "网表指标与当前最优完全相同，下轮需更换实质性重构手法"
@@ -1245,13 +1436,35 @@ def evaluate_node(
                 note = f"kept previous best ({reason})"
                 _log(f"[{case_name}] Round {r_idx} no improvement: {reason} (streak={streak})")
 
+        fail_slot = ""
+        overrun_ps = None
+        overrun_pct = None
+        if not better and not rescued_success:
+            if (
+                eval_mode == "full_sta"
+                and cand_delay_ps is not None
+                and base_delay_ps is not None
+                and float(cand_delay_ps) > float(base_delay_ps) + 1e-6
+            ):
+                fail_slot = "DELAY_PS_OVERRUN"
+                overrun_ps = float(cand_delay_ps) - float(base_delay_ps)
+                overrun_pct = (
+                    overrun_ps / float(base_delay_ps) * 100.0
+                    if float(base_delay_ps) > 0 else 0.0
+                )
+            else:
+                fail_slot = "AREA_NO_GAIN"
         history.append({
             "round": r_idx,
             "repair": rep_idx,
             "mode": mode,
             "area": cand_area,
             "depth": cand_depth,
+            "delay_ps": cand_delay_ps,
             "status": state.get("equiv_status", "PASS"),
+            "failure_slot": fail_slot,
+            "delay_overrun_ps": overrun_ps,
+            "delay_overrun_pct": overrun_pct,
             "tokens": call_tok,
             "note": note,
         })
@@ -1280,11 +1493,14 @@ def evaluate_node(
 
     r1_stop_reason = ""
     base_area_gain = (base_area - best_area) / base_area if base_area > 0 else 0.0
-    base_depth_gain = (base_depth - best_depth) / base_depth if base_depth > 0 else 0.0
+    if eval_mode == "full_sta" and base_delay_ps is not None and best_delay_ps is not None and float(base_delay_ps) > 0:
+        base_delay_gain = (float(base_delay_ps) - float(best_delay_ps)) / float(base_delay_ps)
+    else:
+        base_delay_gain = (base_depth - best_depth) / base_depth if base_depth > 0 else 0.0
     local_significant = (
         best_round == 0
         and accepted
-        and (base_area_gain >= 0.015 or base_depth_gain >= 0.10)
+        and (base_area_gain >= 0.015 or base_delay_gain >= 0.10)
     )
     r1_benign = (
         not made_new_best
@@ -1293,24 +1509,32 @@ def evaluate_node(
             or (not state.get("candidate_ok") and last_status in ("PRESCREEN_SKIP", "DUP_SKIP"))
         )
     )
-    if r_idx == 1 and not near_best_updated and not near_best_rtl and r1_benign:
-        if local_significant:
+    # ARES-style cheap convergence after a completed R1:
+    #   (a) tiny pure-combinational circuits saturate quickly;
+    #   (b) any other R1 with zero gain and no Pareto near_best also stops.
+    # An on_stall library that has not yet been shown keeps one escalation slot.
+    # Fast stop only ends the loop: it never discards best-so-far.
+    r1_no_near = not near_best_updated and not near_best_rtl
+    r1_zero_gain = not made_new_best and not rescued_success
+    small_comb_saturated = (
+        state.get("circuit_type") == "comb"
+        and base_area > 0.0
+        and base_area < 60.0
+        and r1_no_near
+    )
+    pending_stall_skill = _pending_stall_skill_escalation(state)
+    if _ares_fast_stop_enabled() and r_idx == 1 and r1_no_near:
+        if local_significant and r1_benign:
             r1_stop_reason = "r1_early_stop_local_significant"
-        else:
-            tags = set(state.get("archetype_tags") or [])
-            small_comb_near_optimal = (
-                state.get("circuit_type") == "comb"
-                and base_area < 120.0
-                and not (tags & {"A", "C", "D"})
-                and best_round == 0
-                and not accepted
-            )
-            if small_comb_near_optimal:
-                r1_stop_reason = "r1_early_stop_small_comb"
+        elif small_comb_saturated:
+            r1_stop_reason = "r1_early_stop_small_comb_saturated"
+        elif r1_zero_gain and not pending_stall_skill:
+            r1_stop_reason = "r1_early_stop_zero_gain"
     if r1_stop_reason:
         _log(
             f"[{case_name}] R1 early stop ({r1_stop_reason}); "
-            f"local_area_gain={base_area_gain * 100:.2f}%, stall={stall_score:.2f}"
+            f"local_area_gain={base_area_gain * 100:.2f}%, zero_gain={r1_zero_gain}, "
+            f"stall={stall_score:.2f}"
         )
 
     # One bounded bonus round for a high-quality un-rescued near_best or a
@@ -1356,7 +1580,10 @@ def evaluate_node(
     upd: dict[str, Any] = {
         "best_rtl": best_rtl,
         "best_area": best_area,
+        "best_seq_area": best_seq_area,
         "best_depth": best_depth,
+        "best_delay_ps": best_delay_ps,
+        "best_crit_path": best_crit_path,
         "best_summary": best_summary,
         "best_round": best_round,
         "best_equiv": best_equiv,
@@ -1368,6 +1595,8 @@ def evaluate_node(
         "near_best_rtl": near_best_rtl,
         "near_best_area": near_best_area,
         "near_best_depth": near_best_depth,
+        "near_best_delay_ps": near_best_delay_ps,
+        "near_best_crit_path": near_best_crit_path,
         "near_best_summary": near_best_summary,
         "near_best_round": near_best_round,
         "near_best_ltp_steps": near_best_ltp_steps,
@@ -1381,9 +1610,13 @@ def evaluate_node(
         if can_depth_fix:
             upd["action_mode"] = "depth_fix"
             upd["depth_fix_attempts"] = depth_fix_attempts + 1
+            if eval_mode == "full_sta" and base_delay_ps is not None:
+                target_txt = f"delay_ps<={float(base_delay_ps):.2f}ps"
+            else:
+                target_txt = f"ltp<={base_depth}"
             _log(
                 f"[{case_name}] Scheduling Round {r_idx + 1} as depth_fix "
-                f"(attempt #{depth_fix_attempts + 1}, target ltp<={base_depth})"
+                f"(attempt #{depth_fix_attempts + 1}, target {target_txt})"
             )
         else:
             upd["action_mode"] = "refine"

@@ -95,7 +95,20 @@ Agent 会自动执行：
 
 ---
 
-## v6_core 优化流水线（`run_agent.py`）
+## 主流程评测口径：完整 Yosys 面积 + ABC Liberty STA（全项目统一默认）
+
+项目全部主入口（`run_agent.py`、`llm_agent.py`、`run_demo.py`）现已统一默认使用完整 Yosys 面积（含 `synth -flatten` / `memory` / `dfflibmap` 寄存器）与 ABC Liberty 静态时序延时（`ps`，`set_driving_cell INV_X1`、`set_load 10` fF、`WireLoad = "none"`）进行评估与护栏判定；详见 `plan/full_sta_spec.md`。
+
+- 新口径台账统一写入独立文件 **`experiments/results_sta.csv`**（历史简化口径台账 `experiments/results.csv` 230 行只读冻结，严禁混拼）；
+- 默认 `--eval-mode full_sta`、`--strategy langgraph_sta`、`--exp-tag sta_main`；如需复现历史简化口径，可显式传 `--eval-mode demo`；
+- 接受红线：`equiv == PASS && opt_area < base_area && opt_delay_ps <= base_delay_ps`。
+
+```powershell
+# 0-Token 标准完整 STA 本地验证（不调用真实模型，写入 experiments/results_sta.csv）
+python run_agent.py --all-cases --max-rounds 0 --local-mode full --eval-mode full_sta --exp-tag local_sta_pub
+```
+
+## v6_core 历史基线流水线（`--eval-mode demo` 只读归档）
 
 当前 `main` 集成经证据拆件的 **`v6_core`** 终版：0-Token 本地跨层引擎打底（二态无污点直通、假污点消除、RTLIL 词级算术 v2、默认关闭 `xsafe-deepsyn`），叠加 `0.5:0.3` PPA 权重护栏、`yosys-abc` L1b FRAIG-SAT 组合无界证明（gold/opt 显式 `'x` 双守卫）、L2 分档 VCD 诊断与 `depth_fix` 关键路径提示。公开 8 例实测接受 7/8（平均面积 -12.96%、平均深度 -6.77%、总 Token 50,617、耗时 248.45s），自建无 TB 盲测 2/2；完整验收证据见 `experiments/v6_core/acceptance_report.md` 与 `experiments/v6_core/scoring_three_views.json`。
 

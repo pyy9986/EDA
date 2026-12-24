@@ -1,0 +1,28 @@
+.model barrel_shifter
+.inputs n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12 const_0_0 const_0_1 const_0_2 const_0_3 const_0_4 const_0_5 const_0_6
+.outputs n13 n14 n15 n16 n17 n18 n19 n20
+.gate MUX2_X1 A=n21 B=n22 S=n10 Z=n13
+.gate MUX2_X1 A=n22 B=n23 S=n10 Z=n14
+.gate MUX2_X1 A=n23 B=n24 S=n10 Z=n15
+.gate MUX2_X1 A=n24 B=n25 S=n10 Z=n16
+.gate MUX2_X1 A=n25 B=n26 S=n10 Z=n17
+.gate MUX2_X1 A=n26 B=n27 S=n10 Z=n18
+.gate MUX2_X1 A=n27 B=n28 S=n10 Z=n19
+.gate MUX2_X1 A=n28 B=const_0_0 S=n10 Z=n20
+.gate MUX2_X1 A=n2 B=n6 S=n12 Z=n29
+.gate MUX2_X1 A=n3 B=n7 S=n12 Z=n30
+.gate MUX2_X1 A=n4 B=n8 S=n12 Z=n31
+.gate MUX2_X1 A=n5 B=n9 S=n12 Z=n32
+.gate MUX2_X1 A=n6 B=const_0_1 S=n12 Z=n33
+.gate MUX2_X1 A=n7 B=const_0_2 S=n12 Z=n34
+.gate MUX2_X1 A=n8 B=const_0_3 S=n12 Z=n35
+.gate MUX2_X1 A=n9 B=const_0_4 S=n12 Z=n36
+.gate MUX2_X1 A=n29 B=n31 S=n11 Z=n21
+.gate MUX2_X1 A=n30 B=n32 S=n11 Z=n22
+.gate MUX2_X1 A=n31 B=n33 S=n11 Z=n23
+.gate MUX2_X1 A=n32 B=n34 S=n11 Z=n24
+.gate MUX2_X1 A=n33 B=n35 S=n11 Z=n25
+.gate MUX2_X1 A=n34 B=n36 S=n11 Z=n26
+.gate MUX2_X1 A=n35 B=const_0_5 S=n11 Z=n27
+.gate MUX2_X1 A=n36 B=const_0_6 S=n11 Z=n28
+.end

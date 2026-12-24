@@ -470,9 +470,9 @@ def _has_explicit_xz(source: str) -> bool:
     return bool(pattern.search(clean))
 
 
-def _tainted_bits(mod: dict[str, Any]) -> set[int]:
-    """Conservatively mark integer bit IDs transitively tainted by literal 'x' or 'z'."""
-    tainted: set[int] = set()
+def _tainted_bits(mod: dict[str, Any], initial: set[int] | None = None) -> set[int]:
+    """Conservatively mark integer bit IDs tainted by literal 'x'/'z' or `initial` seeds."""
+    tainted: set[int] = set(initial or ())
     changed = True
     while changed:
         changed = False
@@ -495,6 +495,225 @@ def _tainted_bits(mod: dict[str, Any]) -> set[int]:
                         tainted.add(ob)
                         changed = True
     return tainted
+
+
+# ---------------------------------------------------------------------------
+# Fine-grained explicit-X isolation ("X lifting + reachability partitioning").
+#
+# We temporarily lift every explicit x/z literal in the top-level Verilog
+# source into slices of a fresh auxiliary input port.  The lifted design is
+# elaborated with `opt_expr -mux_undef` (so compiler-generated proc_mux
+# placeholders become ordinary 2-state don't-cares), but the lifted port bits
+# remain real inputs.  Forward reachability from those bits identifies exactly
+# the explicit-X dependent cone; every other combinational cell is pure 2-state
+# and can be sent through ABC/sharing.  After optimisation the auxiliary port
+# is stripped and the original x/z literals are put back.  This is generic and
+# never refers to module or signal names.
+# ---------------------------------------------------------------------------
+_XLIFT_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])(?:(\d+)\s*)?'([sS]?)([bBoOdDhH])?([0-9a-fA-F_xXzZ?]+)"
+)
+
+
+def _mask_verilog_comments(source: str) -> str:
+    """Replace comments by spaces while keeping offsets/newlines stable."""
+    def _blank(m: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", m.group(0))
+    return re.sub(r"//[^\n]*|/\*.*?\*/", _blank, source, flags=re.S)
+
+
+def _explicit_literal_bits_msb(size: int | None, signed: bool, base: str | None, digits: str) -> list[str] | None:
+    """Expand an x/z-bearing Verilog literal into its bit characters (MSB first)."""
+    if base is None:
+        # Unbased unsized literal ('x / 'z): context-dependent width; leave it
+        # to the conservative legacy path.
+        return None
+    b = base.lower()
+    if b == "d":
+        if any(ch in "xXzZ?" for ch in digits):
+            bits = [("z" if ch == "?" else ch.lower()) for ch in digits]
+            bits = [bits[0] if bits else "x"] * (size or 32)
+        else:
+            width = size or 32
+            bits = list(format(int(digits) & ((1 << width) - 1), f"0{width}b"))
+    elif b in ("b", "o", "h"):
+        step = {"b": 1, "o": 3, "h": 4}[b]
+        bits: list[str] = []
+        for ch in digits:
+            if ch in "xXzZ?":
+                bits.extend([("z" if ch == "?" else ch.lower())] * step)
+            else:
+                try:
+                    bits.extend(list(format(int(ch, 16 if b == "h" else (8 if b == "o" else 2)), f"0{step}b")))
+                except ValueError:
+                    return None
+    else:
+        return None
+    if size is not None:
+        if len(bits) < size:
+            pad = bits[0] if signed and bits else "0"
+            bits = [pad] * (size - len(bits)) + bits
+        bits = bits[-size:]
+    return bits
+
+
+def _lift_explicit_xz_source(source: str, top: str) -> tuple[str, list[str], str] | None:
+    """Lift top-level explicit x/z literals into a new auxiliary input port.
+
+    Returns (lifted_source, literal_bits_lsb_first, port_name) or None when the
+    source is not suited to this path (e.g. x literals only in submodules).
+    """
+    masked = _mask_verilog_comments(source)
+    tm = re.search(rf"\bmodule\s+{re.escape(top)}\b.*?\bendmodule\b", masked, re.S)
+    if not tm:
+        return None
+    t0, t1 = tm.span()
+    matches = []
+    for m in _XLIFT_LITERAL_RE.finditer(masked):
+        digits = m.group(4)
+        if any(ch in "xXzZ?" for ch in digits):
+            matches.append(m)
+    if not matches:
+        return None
+    # Only top-level literals are lifted: a literal inside another module would
+    # reference a port that does not exist there.
+    if any(m.start() < t0 or m.start() >= t1 for m in matches):
+        return None
+
+    existing = set(re.findall(rf"\b{IDENT}\b", masked))
+    port_name = "__xsafe_x"
+    while port_name in existing:
+        port_name += "_"
+
+    pieces: list[str] = []
+    bits_lsb: list[str] = []
+    last = 0
+    total = 0
+    for m in matches:
+        size_s, signed_s, base, digits = m.groups()
+        size = int(size_s) if size_s else None
+        if base is None and size is None:
+            return None
+        if size is None and base is not None:
+            size = None  # unsized based literal: use natural digit width
+        bits_msb = _explicit_literal_bits_msb(size, bool(signed_s), base, digits)
+        if bits_msb is None:
+            return None
+        lo = total
+        hi = total + len(bits_msb) - 1
+        total += len(bits_msb)
+        bits_lsb.extend(reversed(bits_msb))
+        pieces.append(source[last:m.start()])
+        pieces.append(f"{port_name}[{hi}:{lo}]")
+        last = m.end()
+    pieces.append(source[last:])
+    lifted = "".join(pieces)
+
+    # Insert the auxiliary input port into the top-level module header.
+    mm = re.search(rf"\bmodule\s+{re.escape(top)}\b", lifted)
+    if not mm:
+        return None
+    i = mm.end()
+    while i < len(lifted) and lifted[i].isspace():
+        i += 1
+    if i < len(lifted) and lifted[i] == "#":
+        j = lifted.find("(", i)
+        if j < 0:
+            return None
+        depth = 0
+        k = j
+        while k < len(lifted):
+            if lifted[k] == "(":
+                depth += 1
+            elif lifted[k] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        i = k + 1
+    j = lifted.find("(", i)
+    if j < 0:
+        return None
+    depth = 0
+    k = j
+    while k < len(lifted):
+        if lifted[k] == "(":
+            depth += 1
+        elif lifted[k] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    header = lifted[j:k + 1]
+    w = total
+    if re.search(r"\b(input|output|inout)\b", header):
+        lifted = lifted[:k] + f",\n    input [{w - 1}:0] {port_name}\n" + lifted[k:]
+    else:
+        lifted = lifted[:k] + f", {port_name}" + lifted[k:]
+        semi = lifted.find(";", k)
+        lifted = lifted[:semi + 1] + f"\n    input [{w - 1}:0] {port_name};\n" + lifted[semi + 1:]
+    return lifted, bits_lsb, port_name
+
+
+def _restore_explicit_xz_netlist(netlist: str, top: str, bits_lsb: list[str], port_name: str) -> str | None:
+    """Remove the auxiliary lift port and substitute the original x/z literals."""
+    w = len(bits_lsb)
+
+    def _lit(idx: int) -> str:
+        ch = bits_lsb[idx]
+        return {"x": "1'bx", "z": "1'bz", "0": "1'b0", "1": "1'b1"}.get(ch, "1'bx")
+
+    m = re.search(
+        rf"\bmodule\s+{re.escape(top)}\b\s*(?:#\s*\(.*?\)\s*)?\(([^;]*?)\)\s*;",
+        netlist,
+        re.S,
+    )
+    if not m:
+        return None
+    plist = m.group(1)
+    esc = re.escape(port_name)
+    new_plist = re.sub(rf"\s*,\s*{esc}\b|\b{esc}\s*,\s*", "", plist)
+    if new_plist == plist:
+        return None
+    netlist = netlist[:m.start(1)] + new_plist + netlist[m.end(1):]
+    netlist = re.sub(
+        rf"(?m)^\s*(?:input|wire)\s*(?:\[[^\]]*\]\s*)?{esc}\s*;\s*\n", "", netlist
+    )
+
+    def _rangerep(mo: re.Match[str]) -> str:
+        hi = int(mo.group(1))
+        lo = int(mo.group(2))
+        if not (0 <= hi < w and 0 <= lo < w):
+            return mo.group(0)
+        if hi == lo:
+            return _lit(hi)
+        step = -1 if hi > lo else 1
+        return "{" + ",".join(_lit(i) for i in range(hi, lo + step, step)) + "}"
+
+    def _bitrep(mo: re.Match[str]) -> str:
+        idx = int(mo.group(1))
+        return _lit(idx) if 0 <= idx < w else mo.group(0)
+
+    # Restore multi-bit part-selects (including signed/unsigned decimal index
+    # literals such as `'sd17:'sd15` emitted by `write_verilog -noattr`).
+    netlist = re.sub(
+        rf"\b{esc}\s*\[\s*(?:'[sS]?[dD])?(\d+)\s*:\s*(?:'[sS]?[dD])?(\d+)\s*\]",
+        _rangerep,
+        netlist,
+    )
+    netlist = re.sub(
+        rf"\b{esc}\s*\[\s*(?:'[sS]?[dD])?(\d+)\s*\]",
+        _bitrep,
+        netlist,
+    )
+    if re.search(rf"(?<![A-Za-z0-9_$]){esc}\b(?!\s*\[)", netlist):
+        cat = "{" + ",".join(_lit(i) for i in range(w - 1, -1, -1)) + "}"
+        netlist = re.sub(rf"(?<![A-Za-z0-9_$]){esc}\b(?!\s*\[)", cat, netlist)
+    # Fail safe to the legacy conservative path if any unexpected reference to
+    # the auxiliary lift port remains.
+    if re.search(rf"(?<![A-Za-z0-9_$]){esc}\b", netlist):
+        return None
+    return netlist
 
 
 class PrefixBuilder:
@@ -677,6 +896,26 @@ class PrefixBuilder:
             g, p = ng, np
         return g, p
 
+    def kogge_stone_gp(self, g_in: list[Any], p_in: list[Any]) -> tuple[list[Any], list[Any]]:
+        """Low-fanout (<=2) Kogge-Stone inclusive prefix network.
+
+        Depth log2(n) like Sklansky but every prefix node only drives the
+        adjacent lanes of the next level, at the cost of more nodes.
+        """
+        n = len(g_in)
+        if n == 0:
+            return [], []
+        g, p = list(g_in), list(p_in)
+        step = 1
+        while step < n:
+            ng, np = list(g), list(p)
+            for i in range(step, n):
+                ng[i] = self.OR(g[i], self.AND(p[i], g[i - step]))
+                np[i] = self.AND(p[i], p[i - step])
+            g, p = ng, np
+            step *= 2
+        return g, p
+
     def add_bk(
         self,
         a_bits: list[Any],
@@ -696,6 +935,28 @@ class PrefixBuilder:
         if cin != "0":
             g_init[0] = self.OR(g0[0], self.AND(p0[0], cin))
         g, p = self.brent_kung_gp(g_init, p0)
+        sums = [self.XOR(p0[i], cin if i == 0 else g[i - 1]) for i in range(w)]
+        return sums, g, p
+
+    def add_ks(
+        self,
+        a_bits: list[Any],
+        b_bits: list[Any],
+        cin: Any = "0",
+        out_width: int | None = None,
+    ):
+        """Kogge-Stone variant of add() with max fanout 2."""
+        w = out_width or max(len(a_bits), len(b_bits))
+        a = _pad_unsigned(a_bits, w)
+        b = _pad_unsigned(b_bits, w)
+        if all(bit == "0" for bit in b) and cin == "0":
+            return a, ["0"] * w, ["0"] * w
+        p0 = [self.XOR(a[i], b[i]) for i in range(w)]
+        g0 = [self.AND(a[i], b[i]) for i in range(w)]
+        g_init = list(g0)
+        if cin != "0":
+            g_init[0] = self.OR(g0[0], self.AND(p0[0], cin))
+        g, p = self.kogge_stone_gp(g_init, p0)
         sums = [self.XOR(p0[i], cin if i == 0 else g[i - 1]) for i in range(w)]
         return sums, g, p
 
@@ -868,6 +1129,217 @@ def apply_carry_in_add_fusion(doc: dict[str, Any], top: str) -> bool:
     return changed
 
 
+def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
+    """Move operand additions ahead of pure pipeline registers (pre-add retiming).
+
+    For a pipelined stage `{c, s} <= (A + B) + cin` where A and B each come
+    from an equal-depth chain of plain delay registers, compute `P = A + B` at
+    the *source* side of the chain and pipeline the (W+1)-bit P instead of the
+    two W-bit operands.  The late stage then only computes `P + cin`
+    (an incrementer-like add), preserving cycle-exact behaviour while cutting
+    register storage from 2*W to W+1 bits per stage.  Only zero-reset $dff /
+    $adff chains with exclusive fanout are transformed.
+    """
+    mod = doc["modules"][top]
+    cells = mod["cells"]
+
+    def _out_bits(cell: dict[str, Any]) -> list[int]:
+        dirs = cell.get("port_directions", {})
+        out: list[int] = []
+        for port, bits in cell["connections"].items():
+            if dirs.get(port) == "output":
+                out.extend(b for b in bits if isinstance(b, int))
+        return out
+
+    driver: dict[int, str] = {}
+    for cname, cell in cells.items():
+        for bit in _out_bits(cell):
+            driver[bit] = cname
+    uses: dict[int, int] = {}
+    for cell in cells.values():
+        dirs = cell.get("port_directions", {})
+        for port, bits in cell["connections"].items():
+            if dirs.get(port) != "output":
+                for bit in bits:
+                    if isinstance(bit, int):
+                        uses[bit] = uses.get(bit, 0) + 1
+    for pinfo in mod.get("ports", {}).values():
+        if pinfo["direction"] == "output":
+            for bit in pinfo["bits"]:
+                if isinstance(bit, int):
+                    uses[bit] = uses.get(bit, 0) + 1
+
+    reg_types = ("$dff", "$adff")
+
+    def _chain_from(qbits: list[Any]):
+        """Return (register_cells_operand_to_source, base_bits) or None."""
+        if not qbits or any(not isinstance(b, int) for b in qbits):
+            return None
+        w = len(qbits)
+        chain: list[str] = []
+        cur = list(qbits)
+        while True:
+            dname = driver.get(cur[0])
+            if dname is None:
+                return None
+            rc = cells[dname]
+            if rc["type"] not in reg_types or list(rc["connections"].get("Q", [])) != cur:
+                return None
+            if len(cur) != w:
+                return None
+            chain.append(dname)
+            d_bits = rc["connections"].get("D", [])
+            if len(d_bits) != w:
+                return None
+            prev_name = driver.get(d_bits[0]) if isinstance(d_bits[0], int) else None
+            if (
+                prev_name is not None
+                and prev_name in cells
+                and cells[prev_name]["type"] in reg_types
+                and list(cells[prev_name]["connections"].get("Q", [])) == list(d_bits)
+            ):
+                if any(uses.get(b, 0) != 1 for b in cur):
+                    return None
+                cur = list(d_bits)
+                continue
+            if any(uses.get(b, 0) != 1 for b in cur):
+                return None
+            return chain, list(d_bits)
+
+    candidates = []
+    for an, ac in list(cells.items()):
+        if ac["type"] != "$add" or not _is_unsigned(ac):
+            continue
+        a, b, y = ac["connections"]["A"], ac["connections"]["B"], ac["connections"]["Y"]
+        if len(b) != 1 or any(not isinstance(bb, int) for bb in a + b + y):
+            continue
+        if len(a) != len(y) or len(a) < 6:
+            continue
+        inner_name = driver.get(a[0])
+        if inner_name is None or inner_name == an or inner_name not in cells:
+            continue
+        ic = cells[inner_name]
+        if ic["type"] != "$add" or not _is_unsigned(ic):
+            continue
+        if list(ic["connections"]["Y"]) != list(a):
+            continue
+        if any(uses.get(bb, 0) != 1 for bb in a):
+            continue
+        ia, ib = ic["connections"]["A"], ic["connections"]["B"]
+        if len(ia) != len(ib) or len(ia) != len(a) - 1:
+            continue
+        candidates.append((an, ac, inner_name, ic, ia, ib))
+
+    if not candidates:
+        return False
+
+    new_bits = count(_max_bit_id(mod) + 1)
+    new_ids = count(len(cells) + 1)
+
+    def _fresh(prefix: str) -> str:
+        while True:
+            name = f"${prefix}_{next(new_ids)}"
+            if name not in cells:
+                return name
+
+    changed = False
+    used_inner: set[str] = set()
+    used_regs: set[str] = set()
+    for an, ac, inner_name, ic, ia, ib in candidates:
+        if an not in cells or inner_name not in cells or inner_name in used_inner:
+            continue
+        ca = _chain_from(ia)
+        cb = _chain_from(ib)
+        if not ca or not cb:
+            continue
+        chain_a, base_a = ca
+        chain_b, base_b = cb
+        if len(chain_a) != len(chain_b) or not set(chain_a).isdisjoint(chain_b):
+            continue
+        if any(r in used_regs for r in chain_a + chain_b):
+            continue
+        ref = cells[chain_a[0]]
+        ok = True
+        for rn in chain_a + chain_b:
+            rc = cells[rn]
+            if rc["type"] != ref["type"]:
+                ok = False
+                break
+            for p in ("CLK_POLARITY", "ARST_POLARITY", "ARST_VALUE"):
+                if rc.get("parameters", {}).get(p) != ref.get("parameters", {}).get(p):
+                    ok = False
+                    break
+            if not ok:
+                break
+            for p in ("CLK", "ARST"):
+                if rc["connections"].get(p) != ref["connections"].get(p):
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            continue
+        if ref["type"] == "$adff":
+            rv = ref.get("parameters", {}).get("ARST_VALUE", "0")
+            if isinstance(rv, str):
+                if any(ch != "0" for ch in rv):
+                    continue
+            elif int(rv) != 0:
+                continue
+        w = len(ia)
+        d = len(chain_a)
+
+        # Pre-adder at the source side of the operand pipeline.
+        pre_y = [next(new_bits) for _ in range(w + 1)]
+        pre_name = _fresh("preadd")
+        cells[pre_name] = {
+            "hide_name": 1,
+            "type": "$add",
+            "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": w, "B_WIDTH": w, "Y_WIDTH": w + 1},
+            "attributes": {},
+            "port_directions": {"A": "input", "B": "input", "Y": "output"},
+            "connections": {"A": list(base_a), "B": list(base_b), "Y": pre_y},
+        }
+        # Pipeline the narrower (W+1)-bit pre-sum.
+        prev_q = pre_y
+        for k in range(d):
+            rc = cells[chain_a[k]]
+            q = [next(new_bits) for _ in range(w + 1)]
+            rn = _fresh("prereg")
+            params = dict(rc.get("parameters", {}))
+            params["WIDTH"] = w + 1
+            if rc["type"] == "$adff":
+                params["ARST_VALUE"] = "0" * (w + 1)
+            conns = {"CLK": list(rc["connections"]["CLK"]), "D": list(prev_q), "Q": q}
+            dirs = {"CLK": "input", "D": "input", "Q": "output"}
+            if rc["type"] == "$adff":
+                conns["ARST"] = list(rc["connections"]["ARST"])
+                dirs["ARST"] = "input"
+            cells[rn] = {
+                "hide_name": 1,
+                "type": rc["type"],
+                "parameters": params,
+                "attributes": {},
+                "port_directions": dirs,
+                "connections": conns,
+            }
+            used_regs.add(chain_a[k])
+            used_regs.add(chain_b[k])
+            prev_q = q
+
+        # Late stage now only adds the 1-bit carry to the wide pre-sum.
+        ac["connections"]["A"] = list(prev_q)
+        ac["parameters"]["A_WIDTH"] = w + 1
+
+        del cells[inner_name]
+        used_inner.add(inner_name)
+        for rn in chain_a + chain_b:
+            if rn in cells:
+                del cells[rn]
+        changed = True
+    return changed
+
+
 def _collect_cmp_sub_matches(
     mod: dict[str, Any],
 ) -> tuple[
@@ -921,7 +1393,23 @@ def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") ->
         cy = cell["connections"]["Y"]
         a_sub = _pad_unsigned(list(key[0]), w)
         b_sub = _pad_unsigned(list(key[1]), w)
-        use_skl = (mode == "all_sklansky") or (mode == "hybrid" and idx % 2 == 1)
+        prefix_kind = ""
+        if mode == "all_sklansky" or (mode == "hybrid" and idx % 2 == 1):
+            prefix_kind = "sklansky"
+        elif mode == "all_bk" or (mode == "hybrid-bk" and idx % 2 == 1):
+            prefix_kind = "bk"
+        elif mode == "all_ks" or (mode == "hybrid-ks" and idx % 2 == 1):
+            prefix_kind = "ks"
+        elif isinstance(mode, str) and mode.startswith("prefix-"):
+            # Ablation knob: the first N matched pairs use Sklansky, the rest
+            # keep the shared ripple subtractor form.
+            k = int(mode.split("-", 1)[1])
+            prefix_kind = "sklansky" if idx < k else ""
+        elif isinstance(mode, str) and mode.startswith("drop-"):
+            # Ablation knob: prefix every matched pair except the one at index N.
+            j = int(mode.split("-", 1)[1])
+            prefix_kind = "" if idx == j else "sklansky"
+        use_skl = bool(prefix_kind)
         if not use_skl:
             dy = [pb.new_bit() for _ in range(w + 1)]
             mod["cells"][f"$hyb_sub_{next(pb.ids)}"] = {
@@ -952,7 +1440,12 @@ def apply_cmp_sub_fusion(doc: dict[str, Any], top: str, mode: str = "hybrid") ->
             not_b = [pb.NOT(bit) for bit in b_sub]
             p0 = [pb.XOR(a_sub[i], not_b[i]) for i in range(w)]
             g0 = [pb.AND(a_sub[i], not_b[i]) for i in range(w)]
-            g_zero, p_zero = pb.sklansky_gp(g0, p0)
+            if prefix_kind == "bk":
+                g_zero, p_zero = pb.brent_kung_gp(g0, p0)
+            elif prefix_kind == "ks":
+                g_zero, p_zero = pb.kogge_stone_gp(g0, p0)
+            else:
+                g_zero, p_zero = pb.sklansky_gp(g0, p0)
             gt_bit = g_zero[w - 1]
             ge_bit = pb.OR(g_zero[w - 1], p_zero[w - 1])
             diff = [pb.XOR(p0[i], "1" if i == 0 else pb.OR(g_zero[i - 1], p_zero[i - 1])) for i in range(w)]
@@ -1108,11 +1601,21 @@ def apply_abs_diff_add_share(doc: dict[str, Any], top: str) -> bool:
     return changed
 
 
-def apply_sklansky_arithmetic(doc: dict[str, Any], top: str) -> bool:
-    """Replace wide unsigned $add/$sub and 1-bit incrementers with Sklansky prefix trees."""
+def apply_sklansky_arithmetic(doc: dict[str, Any], top: str, tree: str = "sklansky") -> bool:
+    """Replace wide unsigned $add/$sub and 1-bit incrementers with prefix trees.
+
+    tree: "sklansky" (minimum depth, high fanout), "bk" (Brent-Kung, max fanout
+    2, 2*log depth) or "ks" (Kogge-Stone, max fanout 2, log depth).
+    """
     mod = doc["modules"][top]
     tainted = _tainted_bits(mod)
     pb = PrefixBuilder(mod)
+    if tree == "bk":
+        add_tree = pb.add_bk
+    elif tree == "ks":
+        add_tree = pb.add_ks
+    else:
+        add_tree = pb.add
 
     # Map output bit-tuple -> (cname, cell) for cascaded (A+B)+cin fusion
     add_drivers: dict[tuple[Any, ...], tuple[str, dict[str, Any]]] = {}
@@ -1133,12 +1636,12 @@ def apply_sklansky_arithmetic(doc: dict[str, Any], top: str) -> bool:
         b_nonzero = [i for i, bit in enumerate(b) if bit != "0"]
         a_nonzero = [i for i, bit in enumerate(a) if bit != "0"]
         if len(b_nonzero) == 1 and b_nonzero[0] == 0 and len(a_nonzero) >= 6:
-            sums, _, _ = pb.add(a, ["0"] * len(y), cin=b[0], out_width=len(y))
+            sums, _, _ = add_tree(a, ["0"] * len(y), cin=b[0], out_width=len(y))
             pb.assign_bus(cname, sums, y)
             changed = True
             continue
         if len(a_nonzero) == 1 and a_nonzero[0] == 0 and len(b_nonzero) >= 6:
-            sums, _, _ = pb.add(b, ["0"] * len(y), cin=a[0], out_width=len(y))
+            sums, _, _ = add_tree(b, ["0"] * len(y), cin=a[0], out_width=len(y))
             pb.assign_bus(cname, sums, y)
             changed = True
             continue
@@ -1149,22 +1652,31 @@ def apply_sklansky_arithmetic(doc: dict[str, Any], top: str) -> bool:
                 p_name, p_cell = add_drivers[a_trim]
                 pa, pb_in = p_cell["connections"]["A"], p_cell["connections"]["B"]
                 if not any(bit in tainted for bit in pa + pb_in):
-                    sums, _, _ = pb.add(pa, pb_in, cin=b[0], out_width=len(y))
+                    sums, _, _ = add_tree(pa, pb_in, cin=b[0], out_width=len(y))
                     pb.assign_bus(cname, sums, y)
                     changed = True
                     continue
         # Replace wide unsigned ripple adders (8+ bits)
         if len(y) >= 8 and len(a_nonzero) >= 6 and len(b_nonzero) >= 6:
-            sums, _, _ = pb.add(a, b, cin="0", out_width=len(y))
+            sums, _, _ = add_tree(a, b, cin="0", out_width=len(y))
             pb.assign_bus(cname, sums, y)
             changed = True
     return changed
 
 
-def partition_2state_subcircuit(doc: dict[str, Any], top: str, submod_name: str) -> bool:
-    """Extract pure 2-state combinational cells into `<submod_name>` leaving X/Z & FFs untouched."""
+def partition_2state_subcircuit(
+    doc: dict[str, Any],
+    top: str,
+    submod_name: str,
+    initial_tainted: set[int] | None = None,
+) -> bool:
+    """Extract pure 2-state combinational cells into `<submod_name>` leaving X/Z & FFs untouched.
+
+    `initial_tainted` lets callers mark additional bit IDs (e.g. bits lifted
+    from explicit source x/z literals) as the roots of the protected X cone.
+    """
     mod = doc["modules"][top]
-    tainted = _tainted_bits(mod)
+    tainted = _tainted_bits(mod, initial_tainted)
     core_cells: dict[str, dict[str, Any]] = {}
     outer_cells: dict[str, dict[str, Any]] = {}
     for cname, cell in mod.get("cells", {}).items():
@@ -1262,7 +1774,14 @@ RTLIL_ARITH_RULES = [
     "cmp-sub-all-sklansky",
     "carry-fuse-bk",
     "sklansky-arith",
+    "kogge-stone-arith",
+    "cmp-sub-drop-sweep",
+    "preadd-retime",
 ]
+
+# Named + parameterised compare/subtract fusion variants all derive from one
+# pre-fusion snapshot so they form a fair deterministic portfolio.
+_CMP_SUB_MODE_PREFIXES = ("drop-", "prefix-")
 
 XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
     ("xsafe-share", "opt -full\nshare -aggressive\nopt -full\nclean"),
@@ -1298,13 +1817,13 @@ XSAFE_OPTIONAL_ABC_RECIPES: dict[str, str] = {
     "xsafe-deepsyn": 'techmap\nopt -fast\nabc -g aig -script "+&get -n; &st; &deepsyn -I 4 -J 30 -T 2; &put"\nopt_clean',
 }
 
-# A depth-violating local near seed only gets the fastest four depth-recovery
-# recipes in Phase 4 to bound the extra wall-clock cost.
+# A timing-violating local near seed only gets the cheap `xsafe-share`
+# (`opt -full; share -aggressive`) timing rescue.  The older four AIG recipes
+# produced zero public 0-token wins on near seeds and dominated the wall clock
+# (up to ~55 s for a single large candidate), so they were pruned from the
+# near-seed path; they remain in the full recipe list for best/timing seeds.
 XSAFE_NEAR_SEED_RECIPES: tuple[str, ...] = (
-    "xsafe-level-aig",
-    "xsafe-dc2-bal-rw",
-    "xsafe-abc-D1",
-    "xsafe-resyn2rs",
+    "xsafe-share",
 )
 
 
@@ -1315,8 +1834,21 @@ def _active_abc_recipes(deep_local: bool = False) -> list[tuple[str, str]]:
     return recipes
 
 
-def _is_local_near_seed(area: float, depth: int, base_area: float, base_depth: int) -> bool:
-    """Potentially recoverable depth-violating candidate: >=3% area win, +1..+6 ltp."""
+def _is_local_near_seed(
+    area: float,
+    depth: int,
+    base_area: float,
+    base_depth: int,
+    *,
+    eval_mode: str = "demo",
+    delay_ps: float | None = None,
+    base_delay_ps: float | None = None,
+) -> bool:
+    """Potentially recoverable timing/depth-violating candidate."""
+    if eval_mode == "full_sta" and delay_ps is not None and base_delay_ps is not None:
+        # Any candidate that already beats the baseline area and only slightly
+        # overruns the STA delay is a useful seed for the ABC timing rescue.
+        return area < base_area - 1e-6 and base_delay_ps + 1e-6 < delay_ps <= base_delay_ps * 1.20
     return area <= base_area * 0.97 and base_depth < depth <= base_depth + 6
 
 
@@ -1372,6 +1904,14 @@ def _has_single_cmp_sub_pair(source: str, top: str, work_dir: str) -> bool:
     return len(matched) == 1
 
 
+def _count_cmp_sub_pairs(source: str, top: str, work_dir: str) -> int:
+    doc = _elaborate_json(source, top, work_dir)
+    if not doc or top not in doc.get("modules", {}):
+        return 0
+    _, matched = _collect_cmp_sub_matches(doc["modules"][top])
+    return len(matched)
+
+
 def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str, work_dir: str) -> str | None:
     elab_opts = (
         "opt -full"
@@ -1389,10 +1929,30 @@ def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str
         changed = apply_cmp_sub_fusion(doc, top, mode="hybrid")
     elif mode == "cmp-sub-all-sklansky":
         changed = apply_cmp_sub_fusion(doc, top, mode="all_sklansky")
+    elif mode == "cmp-sub-all-sub":
+        changed = apply_cmp_sub_fusion(doc, top, mode="all_sub")
+    elif mode == "cmp-sub-all-bk":
+        changed = apply_cmp_sub_fusion(doc, top, mode="all_bk")
+    elif mode == "cmp-sub-all-ks":
+        changed = apply_cmp_sub_fusion(doc, top, mode="all_ks")
+    elif mode == "hybrid-cmp-sub-bk":
+        changed = apply_cmp_sub_fusion(doc, top, mode="hybrid-bk")
+    elif mode == "hybrid-cmp-sub-ks":
+        changed = apply_cmp_sub_fusion(doc, top, mode="hybrid-ks")
     elif mode == "sklansky-arith":
         c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
         c2 = apply_sklansky_arithmetic(doc, top)
         changed = c1 or c2
+    elif mode == "brent-kung-arith":
+        c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
+        c2 = apply_sklansky_arithmetic(doc, top, tree="bk")
+        changed = c1 or c2
+    elif mode == "kogge-stone-arith":
+        c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
+        c2 = apply_sklansky_arithmetic(doc, top, tree="ks")
+        changed = c1 or c2
+    elif isinstance(mode, str) and (mode.startswith("prefix-") or mode.startswith("drop-")):
+        changed = apply_cmp_sub_fusion(doc, top, mode=mode)
     elif mode == "abs-diff-add-share":
         changed = apply_abs_diff_add_share(doc, top)
     elif mode == "carry-fuse-bk":
@@ -1409,6 +1969,8 @@ def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str
         changed = apply_brent_kung_arithmetic(doc, top, variant="widest")
     elif mode == "bk-all12":
         changed = apply_brent_kung_arithmetic(doc, top, variant="all", min_width=12)
+    elif mode == "preadd-retime":
+        changed = apply_pipeline_preadd_retiming(doc, top)
     else:
         return None
     if not changed:
@@ -1428,6 +1990,57 @@ def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str
     return emit_single_module_verilog(orig_source, top, netlist)
 
 
+def _generate_lifted_xsafe_abc_candidate(
+    source: str,
+    orig_source: str,
+    top: str,
+    recipe_name: str,
+    recipe_cmd: str,
+    work_dir: str,
+) -> str | None:
+    """Explicit-X path: lift x/z literals to a pseudo port, then isolate only
+    their forward-reachable cone and optimise the remaining 2-state subcircuit."""
+    lifted = _lift_explicit_xz_source(source, top)
+    if not lifted:
+        return None
+    lifted_source, xbits, port_name = lifted
+    elab_dir = os.path.join(work_dir, "lifted_elab")
+    # Elaborate with implicit proc_mux x placeholders resolved as don't-cares;
+    # the lifted port keeps the source-level explicit X values opaque.
+    doc = _elaborate_json(
+        lifted_source, top, elab_dir,
+        opts="opt_expr -mux_undef\nopt_merge\nopt_clean",
+    )
+    if not doc or top not in doc.get("modules", {}):
+        return None
+    mod = doc["modules"][top]
+    pport = mod.get("ports", {}).get(port_name)
+    if not pport:
+        return None
+    submod = f"{top}__core2s"
+    if not partition_2state_subcircuit(
+        doc, top, submod, initial_tainted=set(pport.get("bits", []))
+    ):
+        return None
+    part_json = os.path.join(work_dir, "lift_part.json")
+    with open(part_json, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    mapped_v = os.path.join(work_dir, "mapped.v")
+    part_ys = part_json.replace("\\", "/")
+    map_ys = mapped_v.replace("\\", "/")
+    script = (
+        f"read_json {part_ys}\ncd {submod}\n{recipe_cmd}\ncd ..\n"
+        f"hierarchy -top {top}\nflatten\n{_KEEP_UNDEFINED}\n"
+        f"write_verilog -noattr {map_ys}"
+    )
+    ok, _ = _run_yosys(script, work_dir, name=f"abc_{recipe_name}", timeout=45)
+    if not ok or not os.path.isfile(mapped_v):
+        return None
+    netlist = open(mapped_v, encoding="utf-8", errors="replace").read()
+    cand_full = emit_single_module_verilog(orig_source, top, netlist)
+    return _restore_explicit_xz_netlist(cand_full, top, xbits, port_name)
+
+
 def _generate_xsafe_abc_candidate(
     source: str,
     orig_source: str,
@@ -1437,6 +2050,18 @@ def _generate_xsafe_abc_candidate(
     work_dir: str,
 ) -> str | None:
     explicit_xz = _has_explicit_xz(source)
+    orig_explicit_xz = _has_explicit_xz(orig_source) if orig_source else explicit_xz
+    if explicit_xz and orig_explicit_xz:
+        # Preferred fine-grained route for genuinely 4-state RTL: lift explicit
+        # X literals from the user source, drop only compiler-inserted proc_mux
+        # placeholders, then partition on the reachable cone of the lifted bits.
+        # Do NOT lift compiler-generated placeholder x's emitted by write_verilog
+        # for pure 2-state RTLIL seeds (orig_explicit_xz is False).
+        lifted_cand = _generate_lifted_xsafe_abc_candidate(
+            source, orig_source, top, recipe_name, recipe_cmd, work_dir
+        )
+        if lifted_cand:
+            return lifted_cand
     doc = _elaborate_json(source, top, work_dir)
     if not doc or top not in doc.get("modules", {}):
         return None
@@ -1504,8 +2129,12 @@ def _eval_and_accept(
     eda_timeout: int,
     base_area: float | None = None,
     near_sink: list[dict[str, Any]] | None = None,
+    timing_sink: list[dict[str, Any]] | None = None,
+    eval_mode: str = "demo",
+    constr_path: str = "",
+    base_delay_ps: float | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Run 1s PPA prescreen first; only invoke equivalence check if PPA beats current best."""
+    """Run PPA prescreen first; only invoke equivalence check if PPA beats current best."""
     cand_dir = os.path.join(work_dir, f"local_{label}")
     os.makedirs(cand_dir, exist_ok=True)
     cand_path = os.path.join(cand_dir, "cand.v")
@@ -1516,15 +2145,18 @@ def _eval_and_accept(
     syn_ok, syn_err = eda.quick_syntax_check(cand_path)
     if not syn_ok:
         return False, {
-            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None,
+            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None, "delay_ps": None,
             "status": "SYNTH_FAIL", "tokens": 0, "note": f"{label}: {eda.summarize_error_note('synthesis', syn_err)}",
         }
 
-    # 1s Yosys PPA prescreen
-    prof = eda.synthesize_and_profile(cand_path, top, cand_dir, tag=label, timeout=eda_timeout)
+    # Yosys PPA prescreen
+    prof = eda.synthesize_and_profile(
+        cand_path, top, cand_dir, tag=label, timeout=eda_timeout,
+        eval_mode=eval_mode, constr_path=constr_path,
+    )
     if not prof["ok"]:
         return False, {
-            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None,
+            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None, "delay_ps": None,
             "status": "SYNTH_FAIL", "tokens": 0, "note": f"{label}: {eda.summarize_error_note('synthesis', prof['error'])}",
         }
 
@@ -1535,9 +2167,13 @@ def _eval_and_accept(
         best_depth=best["depth"],
         base_depth=base_depth,
         base_area=base_area,
+        eval_mode=eval_mode,
+        cand_delay_ps=prof.get("delay_ps"),
+        best_delay_ps=best.get("delay_ps"),
+        base_delay_ps=base_delay_ps,
     )
     # Hard acceptance red line: a candidate may never exceed the original
-    # baseline area, even on the best-so-far depth-improvement path.
+    # baseline area, even on the best-so-far depth/delay-improvement path.
     if better and base_area is not None and not (prof["area"] < base_area):
         better = False
         reason = f"area_not_below_baseline ({prof['area']:.3f} >= {base_area:.3f})"
@@ -1545,17 +2181,51 @@ def _eval_and_accept(
         if (
             near_sink is not None
             and base_area is not None
-            and _is_local_near_seed(float(prof["area"]), int(prof["depth"]), base_area, base_depth)
-            and (not near_sink or float(prof["area"]) < near_sink[0]["area"])
+            and _is_local_near_seed(
+                float(prof["area"]), int(prof["depth"]), base_area, base_depth,
+                eval_mode=eval_mode, delay_ps=prof.get("delay_ps"), base_delay_ps=base_delay_ps,
+            )
         ):
-            near_sink[:] = [{
-                "rtl": cand_rtl,
-                "area": float(prof["area"]),
-                "depth": int(prof["depth"]),
-                "label": label,
-            }]
+            # Keep a small portfolio of the smallest-area timing-violating
+            # seeds (a pure area-greedy single slot hides structurally
+            # different candidates that ABC can rescue better).
+            nkey = _local_seed_key(cand_rtl)
+            if not any(_local_seed_key(s["rtl"]) == nkey for s in near_sink):
+                near_sink.append({
+                    "rtl": cand_rtl,
+                    "area": float(prof["area"]),
+                    "depth": int(prof["depth"]),
+                    "delay_ps": prof.get("delay_ps"),
+                    "label": label,
+                })
+                near_sink.sort(key=lambda s: (s["area"], s["label"]))
+                del near_sink[2:]
+        if (
+            timing_sink is not None
+            and eval_mode == "full_sta"
+            and base_area is not None
+            and base_delay_ps is not None
+            and prof.get("delay_ps") is not None
+            and float(prof["delay_ps"]) < float(base_delay_ps) - 1e-6
+            and float(prof["area"]) <= float(base_area) * 1.01
+        ):
+            # Delay-improved but slightly larger than baseline: ABC recipes
+            # seeded from this structure often recover the area back below
+            # baseline while keeping the timing win.
+            tkey = _local_seed_key(cand_rtl)
+            if not any(_local_seed_key(s["rtl"]) == tkey for s in timing_sink):
+                timing_sink.append({
+                    "rtl": cand_rtl,
+                    "area": float(prof["area"]),
+                    "depth": int(prof["depth"]),
+                    "delay_ps": prof.get("delay_ps"),
+                    "label": label,
+                })
+                timing_sink.sort(key=lambda s: (s["area"], s["label"]))
+                del timing_sink[2:]
         return False, {
             "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
+            "delay_ps": prof.get("delay_ps"),
             "status": "PRESCREEN_SKIP", "tokens": 0, "note": f"{label}: {reason}",
         }
 
@@ -1575,13 +2245,17 @@ def _eval_and_accept(
     if not eq["ok"]:
         return False, {
             "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
+            "delay_ps": prof.get("delay_ps"),
             "status": f"EQUIV_{eq['status']}", "tokens": 0,
             "note": f"{label}: {eda.summarize_error_note('equiv', eq['summary'])}",
         }
 
     best["rtl"] = cand_rtl
     best["area"] = prof["area"]
+    best["seq_area"] = prof.get("seq_area", 0.0)
     best["depth"] = prof["depth"]
+    best["delay_ps"] = prof.get("delay_ps")
+    best["crit_path_summary"] = prof.get("crit_path_summary", "")
     best["summary"] = prof["summary"]
     best["equiv"] = eq["status"]
     best["equiv_evidence"] = eq.get("evidence", "")
@@ -1590,6 +2264,7 @@ def _eval_and_accept(
     best["win_labels"].append(label)
     return True, {
         "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
+        "delay_ps": prof.get("delay_ps"),
         "status": eq["status"], "tokens": 0,
         "note": f"{label} NEW BEST ({reason}, {eq['tb_source']})",
     }
@@ -1615,11 +2290,17 @@ def run_local_cross_layer(
     eda_timeout = int(state.get("eda_timeout", 120))
     base_area = float(base_prof["area"])
     base_depth = int(base_prof["depth"])
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
+    base_delay_ps = base_prof.get("delay_ps")
 
     best: dict[str, Any] = {
         "rtl": baseline_rtl,
         "area": float(base_prof["area"]),
+        "seq_area": float(base_prof.get("seq_area", 0.0)),
         "depth": base_depth,
+        "delay_ps": base_delay_ps,
+        "crit_path_summary": base_prof.get("crit_path_summary", ""),
         "summary": base_prof["summary"],
         "equiv": "BASELINE",
         "equiv_src": "",
@@ -1627,9 +2308,11 @@ def run_local_cross_layer(
         "win_labels": [],
     }
     history: list[dict[str, Any]] = []
-    # Phase 1-3 near seeds are profiled only (no equivalence check yet); at most
-    # one is kept: the smallest-area candidate within the bounded depth window.
+    # Phase 1-3 near seeds are profiled only (no equivalence check yet); up to
+    # two smallest-area timing-violating candidates and up to two
+    # delay-improved area-near candidates are kept as Phase-4 seeds.
     local_near_seeds: list[dict[str, Any]] = []
+    local_timing_seeds: list[dict[str, Any]] = []
     common_kw = dict(
         baseline_path=baseline_path,
         top=top,
@@ -1644,18 +2327,24 @@ def run_local_cross_layer(
         enable_formal=enable_formal,
         formal_timeout=formal_timeout,
         eda_timeout=eda_timeout,
+        eval_mode=eval_mode,
+        constr_path=constr_path,
+        base_delay_ps=base_delay_ps,
     )
 
     def _log_retained_near_seed(entry: dict[str, Any], label: str) -> None:
         if entry.get("status") != "PRESCREEN_SKIP":
             return
-        if local_near_seeds and local_near_seeds[0]["label"] == label:
-            print(
-                f"[agent] [{state.get('case_name', top)}] Local near seed retained: {label} "
-                f"area={local_near_seeds[0]['area']:.3f}, ltp={local_near_seeds[0]['depth']} "
-                f"(base_area={base_area:.3f}, base_depth={base_depth})",
-                flush=True,
-            )
+        for seed in local_near_seeds + local_timing_seeds:
+            if seed["label"] == label:
+                kind = "near" if seed in local_near_seeds else "timing-favorable"
+                print(
+                    f"[agent] [{state.get('case_name', top)}] Local {kind} seed retained: {label} "
+                    f"area={seed['area']:.3f}, delay={seed.get('delay_ps')}, ltp={seed['depth']} "
+                    f"(base_area={base_area:.3f}, base_depth={base_depth})",
+                    flush=True,
+                )
+                break
 
     if local_mode in ("src", "full"):
         # Phase 1: Composable generic source-level rewrites
@@ -1668,7 +2357,8 @@ def run_local_cross_layer(
             if _strip_comments(cand) == base_clean:
                 continue
             won, entry = _eval_and_accept(
-                cand, label, "local_src", near_sink=local_near_seeds, **common_kw
+                cand, label, "local_src", near_sink=local_near_seeds,
+                timing_sink=local_timing_seeds, **common_kw
             )
             history.append(entry)
             if won:
@@ -1683,26 +2373,40 @@ def run_local_cross_layer(
     if local_mode in ("rtlil", "full"):
         # Phase 2 & 3: Word-level RTLIL arithmetic transforms
         cmp_sub_seed: str | None = None
-        cmp_sub_single = False
-        for mode in RTLIL_ARITH_RULES:
+        pending_modes: list[str] = list(RTLIL_ARITH_RULES)
+        mode_idx = 0
+        while mode_idx < len(pending_modes):
+            mode = pending_modes[mode_idx]
+            mode_idx += 1
+            if mode == "cmp-sub-drop-sweep":
+                # Deterministic coverage sweep: prefix every matched pair except
+                # one, rotating the shared ripple pair over all matched pairs.
+                # All sweep variants derive from the same pre-fusion snapshot.
+                snap = cmp_sub_seed if cmp_sub_seed is not None else best["rtl"]
+                with tempfile.TemporaryDirectory(prefix="rtlil_sweep_probe_") as td:
+                    n_pairs = _count_cmp_sub_pairs(snap, top, td)
+                pending_modes[mode_idx:mode_idx] = [
+                    f"drop-{j}" for j in range(min(n_pairs, 12))
+                ]
+                continue
             seed_for_mode = best["rtl"]
-            if mode in ("hybrid-cmp-sub", "cmp-sub-all-sklansky"):
-                # With exactly one match, generate both compare+subtract
-                # variants from the same snapshot so a win by the hybrid never
-                # hides the all-Sklansky variant.  Multi-pair circuits keep
-                # their original best-so-far chaining behavior.
+            is_cmp_sub_mode = (
+                mode in ("hybrid-cmp-sub", "cmp-sub-all-sklansky")
+                or mode.startswith(_CMP_SUB_MODE_PREFIXES)
+            )
+            if is_cmp_sub_mode:
+                # Every compare/subtract fusion variant derives from the same
+                # pre-fusion snapshot so the deterministic portfolio is fair.
                 if cmp_sub_seed is None:
                     cmp_sub_seed = best["rtl"]
-                    with tempfile.TemporaryDirectory(prefix="rtlil_cmp_probe_") as td:
-                        cmp_sub_single = _has_single_cmp_sub_pair(cmp_sub_seed, top, td)
-                if cmp_sub_single:
-                    seed_for_mode = cmp_sub_seed
+                seed_for_mode = cmp_sub_seed
             with tempfile.TemporaryDirectory(prefix=f"rtlil_{mode}_") as td:
                 cand = _generate_arith_candidate(seed_for_mode, baseline_rtl, top, mode, td)
             if not cand:
                 continue
             won, entry = _eval_and_accept(
-                cand, mode, "local_rtlil", near_sink=local_near_seeds, **common_kw
+                cand, mode, "local_rtlil", near_sink=local_near_seeds,
+                timing_sink=local_timing_seeds, **common_kw
             )
             history.append(entry)
             if won:
@@ -1716,11 +2420,24 @@ def run_local_cross_layer(
             if mode == "carry-fuse-bk":
                 carry_area = entry.get("area")
                 carry_depth = entry.get("depth")
+                carry_delay = entry.get("delay_ps")
+                near_overrun = (
+                    (
+                        eval_mode == "full_sta"
+                        and carry_delay is not None
+                        and base_delay_ps is not None
+                        and base_delay_ps < float(carry_delay) <= base_delay_ps * 1.20
+                    )
+                    or (
+                        eval_mode != "full_sta"
+                        and carry_depth is not None
+                        and base_depth < int(carry_depth) <= base_depth + 6
+                    )
+                )
                 if (
                     carry_area is not None
-                    and carry_depth is not None
                     and float(carry_area) < base_area
-                    and base_depth < int(carry_depth) <= base_depth + 6
+                    and near_overrun
                 ):
                     # Carry fusion helped area but left a small depth overrun:
                     # selectively retry with a low-fanout Brent-Kung prefix tree.
@@ -1735,7 +2452,8 @@ def run_local_cross_layer(
                         if not vcand:
                             continue
                         vwon, ventry = _eval_and_accept(
-                            vcand, variant_label, "local_rtlil", **common_kw
+                            vcand, variant_label, "local_rtlil",
+                            timing_sink=local_timing_seeds, **common_kw
                         )
                         history.append(ventry)
                         if vwon:
@@ -1746,30 +2464,42 @@ def run_local_cross_layer(
                             )
 
     # Phase 4: ABC refinement (both `abc` and `full` modes).  Seeds are the
-    # deduplicated [current best, original baseline] plus the optional local
-    # near seed (at most three seeds); a near seed runs only the fastest four
-    # depth-recovery recipes to bound wall-clock cost.
+    # deduplicated [current best, original baseline], the small timing-violating
+    # near-seed portfolio and the delay-improved area-near seeds.  A near seed
+    # runs only the single cheap sharing recipe to bound wall-clock cost;
+    # timing-favorable seeds run the full recipe list because that is where
+    # the area recovery usually comes from.
     if local_mode in ("abc", "full"):
         recipes = _active_abc_recipes(bool(state.get("deep_local", False)))
         seeds: list[dict[str, Any]] = []
         seen_seed_keys: set[str] = set()
 
-        def _add_seed(rtl: str, origin: str) -> None:
+        def _add_seed(rtl: str, origin: str, area: float | None = None) -> None:
             key = _local_seed_key(rtl)
             if not key or key in seen_seed_keys:
                 return
             seen_seed_keys.add(key)
-            seeds.append({"rtl": rtl, "origin": origin})
+            seeds.append({"rtl": rtl, "origin": origin, "area": area})
 
-        _add_seed(best["rtl"], "best")
-        _add_seed(baseline_rtl, "baseline")
+        _add_seed(best["rtl"], "best", best.get("area"))
+        _add_seed(baseline_rtl, "baseline", base_area)
         for near in local_near_seeds:
-            _add_seed(near["rtl"], "near")
-        for seed in seeds[:3]:
+            _add_seed(near["rtl"], "near", near.get("area"))
+        for timing in local_timing_seeds:
+            _add_seed(timing["rtl"], "timing", timing.get("area"))
+        for seed in seeds:
             origin = seed["origin"]
             seed_recipes = recipes
             if origin == "near":
                 seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
+            # Seeds that have already become >1% larger than the best accepted
+            # candidate cannot plausibly win; skip them to bound wall-clock.
+            if (
+                origin != "best"
+                and seed.get("area") is not None
+                and float(seed["area"]) > float(best["area"]) * 1.01
+            ):
+                continue
             for recipe_name, recipe_cmd in seed_recipes:
                 label = recipe_name if origin == "best" else f"{recipe_name}__{origin}"
                 with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
@@ -1807,6 +2537,10 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
     best_depth = int(state["best_depth"])
     work_dir = os.path.abspath(state["work_dir"])
     base_area = float(state["base_area"]) if state.get("base_area") is not None else None
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
+    base_delay_ps = state.get("base_delay_ps")
+    best_delay_ps = state.get("best_delay_ps")
 
     def _accept_candidate(cand: str | None, rname: str) -> dict[str, Any] | None:
         if not cand:
@@ -1820,13 +2554,18 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
         if not syn_ok:
             return None
         prof = eda.synthesize_and_profile(
-            cpath, top, rdir, tag=rname, timeout=int(state.get("eda_timeout", 120))
+            cpath, top, rdir, tag=rname, timeout=int(state.get("eda_timeout", 120)),
+            eval_mode=eval_mode, constr_path=constr_path,
         )
         if not prof["ok"]:
             return None
         better, reason = eda.is_better_candidate(
             prof["area"], prof["depth"], best_area, best_depth, base_depth,
             base_area=base_area,
+            eval_mode=eval_mode,
+            cand_delay_ps=prof.get("delay_ps"),
+            best_delay_ps=best_delay_ps,
+            base_delay_ps=base_delay_ps,
         )
         if not better:
             return None
@@ -1848,7 +2587,10 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
         return {
             "rtl": cand,
             "area": prof["area"],
+            "seq_area": prof.get("seq_area", 0.0),
             "depth": prof["depth"],
+            "delay_ps": prof.get("delay_ps"),
+            "crit_path_summary": prof.get("crit_path_summary", ""),
             "summary": prof["summary"],
             "equiv_status": eq["status"],
             "equiv_evidence": eq.get("evidence", ""),
@@ -1902,14 +2644,35 @@ def _polish_depth_allowed(
     )
 
 
+def _polish_delay_allowed(
+    cur_area: float,
+    cur_delay_ps: float,
+    cand_area: float,
+    cand_delay_ps: float,
+    base_delay_ps: float,
+) -> bool:
+    """Reject tiny area gains that regress STA delay; never exceed base_delay_ps."""
+    if cand_area >= cur_area or cand_delay_ps > base_delay_ps + 1e-6:
+        return False
+    if cand_delay_ps <= cur_delay_ps + 1e-6:
+        return True
+    area_drop = (cur_area - cand_area) / cur_area if cur_area > 0 else 0.0
+    delay_inc = (cand_delay_ps - cur_delay_ps) / max(1.0, cur_delay_ps)
+    return area_drop >= 0.015 and delay_inc <= 0.02
+
+
 def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any] | None:
-    """Post-LLM zero-token ABC polish with an explicit depth-regression guard."""
+    """Post-LLM zero-token ABC polish with an explicit timing/depth-regression guard."""
     top = state["top"]
     baseline_rtl = state.get("baseline_rtl", "")
     baseline_path = os.path.abspath(state["baseline_path"])
     base_depth = int(state["base_depth"])
     cur_area = float(state.get("candidate_area", state.get("best_area", 0.0)))
     cur_depth = int(state.get("candidate_depth", state.get("best_depth", base_depth)))
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
+    base_delay_ps = state.get("base_delay_ps")
+    cur_delay_ps = state.get("candidate_delay_ps", state.get("best_delay_ps", base_delay_ps))
     work_dir = os.path.abspath(state["work_dir"])
     recipe_map = dict(XSAFE_ABC_RECIPES)
     recipes = [
@@ -1932,24 +2695,35 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
         if not syn_ok:
             continue
         prof = eda.synthesize_and_profile(
-            cpath, top, pdir, tag=rname, timeout=int(state.get("eda_timeout", 120))
+            cpath, top, pdir, tag=rname, timeout=int(state.get("eda_timeout", 120)),
+            eval_mode=eval_mode, constr_path=constr_path,
         )
         if not prof["ok"]:
             continue
         better, reason = eda.is_better_candidate(
             prof["area"], prof["depth"], cur_area, cur_depth, base_depth,
             base_area=(float(state["base_area"]) if state.get("base_area") is not None else None),
+            eval_mode=eval_mode,
+            cand_delay_ps=prof.get("delay_ps"),
+            best_delay_ps=cur_delay_ps,
+            base_delay_ps=base_delay_ps,
         )
         if not better:
             continue
-        depth_safe = _polish_depth_allowed(
-            cur_area,
-            cur_depth,
-            float(prof["area"]),
-            int(prof["depth"]),
-            base_depth,
-        )
-        if not depth_safe:
+        if (
+            eval_mode == "full_sta"
+            and cur_delay_ps is not None
+            and base_delay_ps is not None
+            and prof.get("delay_ps") is not None
+        ):
+            timing_safe = _polish_delay_allowed(
+                cur_area, float(cur_delay_ps), float(prof["area"]), float(prof["delay_ps"]), float(base_delay_ps)
+            )
+        else:
+            timing_safe = _polish_depth_allowed(
+                cur_area, cur_depth, float(prof["area"]), int(prof["depth"]), base_depth,
+            )
+        if not timing_safe:
             continue
         eq = eda.check_equivalence(
             gold_rtl=baseline_path,
@@ -1968,10 +2742,14 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
             continue
         cur_area = float(prof["area"])
         cur_depth = int(prof["depth"])
+        cur_delay_ps = prof.get("delay_ps")
         best_result = {
             "rtl": cand,
             "area": cur_area,
+            "seq_area": prof.get("seq_area", 0.0),
             "depth": cur_depth,
+            "delay_ps": cur_delay_ps,
+            "crit_path_summary": prof.get("crit_path_summary", ""),
             "summary": prof["summary"],
             "equiv_status": eq["status"],
             "equiv_evidence": eq.get("evidence", ""),

@@ -1,0 +1,9 @@
+case,top,circuit_type,base_delay_ps,opt_delay_ps,delay_delta_pct,base_area_check,opt_area_check,base_ltp_check,opt_ltp_check,base_abc_area,opt_abc_area,base_gates,opt_gates,base_crit_endpoints,opt_crit_endpoints,note
+case1,barrel_shifter,comb,212.56,210.20,-1.11,44.688,40.964,3,3,44.69,40.96,24,31,ctrl[2] -> ins_01_out,ctrl[2] -> ins_00_out,正式映射保留子模块后展平导出，3级路径完整统计；基线含7处常量输入(独立伪PI)；降低(改善)
+case2,fp_rounding,comb,980.72,980.72,+0.00,88.046,88.046,11,11,88.05,88.05,76,76,rnd_mode_i[0] -> abs_rounded_o[20],rnd_mode_i[0] -> abs_rounded_o[20],回滚基线(去换行字节一致)，实测延时相同；不变
+case3,fixed_point_subtractor,comb,1213.73,2170.42,+78.82,426.132,371.602,32,28,426.13,371.60,382,329,b[1] -> c[31],a[31] -> c[31],ltp 32→28但ps上升：面积映射引入OAI33_X1等复杂门与高扇出；升高(恶化)
+case4,div_16bit,comb,3137.96,3622.93,+15.45,794.010,715.008,61,59,794.01,715.01,707,622,B[2] -> odd[7],B[1] -> odd[1],ltp 61→59但ps上升：组合乘法/除法门级重构导致关键路径变慢；升高(恶化)
+case5,verified_accu,seq,490.48,462.49,-5.71,76.342,61.978,51,50,76.34,61.98,76,57,data_in[1] -> 0_data_out_9_0[9],count[0] -> 071[8],时序组合数据通路，延时降低且面积/ltp同降；降低(改善)
+case6,LIFObuffer,seq,469.00,374.92,-20.06,111.986,58.254,16,15,111.99,58.25,113,62,SP[1] -> 3_stack_mem_2_3_0[3],SP[0] -> memwr_ADDR,时序组合路径显著缩短；优化版stack_mem未展开($memrd/$memwr_v2)，仅覆盖已映射组合逻辑；降低(改善)
+case7,verified_adder_64bit,seq,711.69,741.42,+4.18,485.716,479.066,68,56,485.72,479.07,404,444,a2_ff1[1] -> add_13.Y[16],b4_ff3[1] -> 0442[16],ltp 68→56但ps略升：高扇出/门延时权衡；升高(恶化)
+case8,verified_radix2_div,seq,609.75,591.50,-2.99,238.602,227.962,80,70,238.60,227.96,213,193,REMAINER[1] -> abc_1639_procmux_37_Y_0,REMAINER[1] -> 064[0],含同步复位R端OR2_X1完整计入，延时小幅下降；降低(改善)

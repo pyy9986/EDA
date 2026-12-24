@@ -43,6 +43,9 @@ class OptState(TypedDict, total=False):
     seen_digests: list[str]
     post_abc_rescued: bool
     record_csv: bool
+    eval_mode: str              # "full_sta" | "demo"
+    constr_path: str
+    csv_path: str
 
     # ---- Baseline profile ----
     baseline_rtl: str
@@ -50,6 +53,8 @@ class OptState(TypedDict, total=False):
     base_area: float
     base_seq_area: float
     base_depth: int
+    base_delay_ps: float | None
+    base_crit_path: str
     base_summary: str
     archetype_tags: list[str]
     archetype_reasons: dict[str, list[str]]
@@ -68,6 +73,8 @@ class OptState(TypedDict, total=False):
     candidate_area: float
     candidate_seq_area: float
     candidate_depth: int
+    candidate_delay_ps: float | None
+    candidate_crit_path: str
     candidate_summary: str
     candidate_ltp_steps: list[str]
     candidate_equiv_evidence: str
@@ -80,7 +87,10 @@ class OptState(TypedDict, total=False):
     # ---- Best-so-far tracking ----
     best_rtl: str
     best_area: float
+    best_seq_area: float
     best_depth: int
+    best_delay_ps: float | None
+    best_crit_path: str
     best_summary: str
     best_round: int             # 0 means baseline (no better candidate accepted)
     best_equiv: str             # "BASELINE" | "PASS" | "SKIP"
@@ -90,10 +100,12 @@ class OptState(TypedDict, total=False):
     stall_score: float
     compact_best_rtl: str
 
-    # ---- Pareto near-best cache (lower area, slightly above base_depth) ----
+    # ---- Pareto near-best cache (lower area, slightly above base timing/depth) ----
     near_best_rtl: str
     near_best_area: float
     near_best_depth: int
+    near_best_delay_ps: float | None
+    near_best_crit_path: str
     near_best_summary: str
     near_best_round: int
     near_best_ltp_steps: list[str]

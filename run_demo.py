@@ -127,16 +127,37 @@ def resolve_tb_file(baseline: str) -> str:
 
 
 def score_design(
-    yosys_bin: str, lib_file: str, rtl_file: str, top: str, work_dir: str, tag: str
-) -> tuple[str, str]:
+    yosys_bin: str,
+    lib_file: str,
+    rtl_file: str,
+    top: str,
+    work_dir: str,
+    tag: str,
+    eval_mode: str = "full_sta",
+    constr_path: str = "",
+) -> dict:
+    from agent import eda
+
     rtl_p = tools.posix_path(rtl_file)
     lib_p = tools.posix_path(lib_file)
-    ys_cmd = (
-        f"read_verilog -sv {rtl_p}; "
-        f"read_liberty -lib {lib_p}; "
-        f"hierarchy -top {top}; proc; opt; techmap; opt; "
-        f"abc -liberty {lib_p}; stat -liberty {lib_p}; ltp"
-    )
+    if eval_mode == "full_sta":
+        resolved_constr = eda.ensure_constr_file(constr_path)
+        constr_p = tools.posix_path(resolved_constr)
+        ys_cmd = (
+            f"read_verilog -sv {rtl_p}; "
+            f"read_liberty -lib {lib_p}; "
+            f"synth -top {top} -flatten; "
+            f"dfflibmap -liberty {lib_p}; "
+            f"abc -liberty {lib_p} -constr {constr_p}; "
+            f"opt_clean; stat -liberty {lib_p}; ltp"
+        )
+    else:
+        ys_cmd = (
+            f"read_verilog -sv {rtl_p}; "
+            f"read_liberty -lib {lib_p}; "
+            f"hierarchy -top {top}; proc; opt; techmap; opt; "
+            f"abc -liberty {lib_p}; stat -liberty {lib_p}; ltp"
+        )
     log_path = os.path.join(work_dir, f"score_{tag}.log")
     proc = subprocess.run(
         [yosys_bin, "-p", ys_cmd],
@@ -155,23 +176,27 @@ def score_design(
 
     areas = re.findall(r"Chip area for (?:top )?module '[^']*': ([0-9.]+)", proc.stdout)
     depths = re.findall(r"\(length=([0-9]+)\)", proc.stdout)
-    area = areas[-1] if areas else ""
-    depth = depths[-1] if depths else ""
-    return area, depth
+    seqs = re.findall(r"of which used for sequential elements:\s*([0-9.]+)", proc.stdout)
+    delays = [float(x) for x in re.findall(r"Delay\s*=\s*([0-9.]+)\s*ps", proc.stdout)]
+    return {
+        "area": areas[-1] if areas else "",
+        "seq_area": seqs[-1] if seqs else "0.000",
+        "depth": depths[-1] if depths else "",
+        "delay_ps": f"{max(delays):.2f}" if delays else "",
+    }
 
 
 def build_report(
     out: str,
     baseline: str,
     top: str,
-    ba: str,
-    bd: str,
-    oa: str,
-    od: str,
+    base_metrics: dict,
+    opt_metrics: dict,
     equiv: str,
     resp: str,
     eqlog: str,
     equiv_tb: str,
+    eval_mode: str = "full_sta",
 ) -> str:
     def fnum(x: str):
         try:
@@ -183,22 +208,42 @@ def build_report(
         bf, of = fnum(b), fnum(o)
         if bf is None or of is None or bf == 0:
             return "n/a"
-        return f"{(of - bf) / bf * 100:+.1f}%"
+        return f"{(of - bf) / bf * 100:+.2f}%"
 
-    ba_f, oa_f, bd_f, od_f = fnum(ba), fnum(oa), fnum(bd), fnum(od)
+    ba, bd = base_metrics["area"], base_metrics["depth"]
+    oa, od = opt_metrics["area"], opt_metrics["depth"]
+    b_seq, o_seq = base_metrics.get("seq_area", "0.000"), opt_metrics.get("seq_area", "0.000")
+    b_ps, o_ps = base_metrics.get("delay_ps", ""), opt_metrics.get("delay_ps", "")
+
+    ba_f, oa_f = fnum(ba), fnum(oa)
+    bd_f, od_f = fnum(bd), fnum(od)
+    bp_f, op_f = fnum(b_ps), fnum(o_ps)
     area_ok = ba_f is not None and oa_f is not None and oa_f < ba_f
-    depth_ok = bd_f is not None and od_f is not None and od_f <= bd_f
-    accepted = equiv == "PASS" and area_ok and depth_ok
+    if eval_mode == "full_sta" and bp_f is not None and op_f is not None:
+        timing_ok = op_f <= bp_f + 1e-6
+    else:
+        timing_ok = bd_f is not None and od_f is not None and od_f <= bd_f
+    accepted = equiv == "PASS" and area_ok and timing_ok
+
+    rows = [
+        ui.fill(ui.get("report.row_area"), base=ba, opt=oa, delta=delta(ba, oa)),
+    ]
+    if eval_mode == "full_sta":
+        rows.append(f"| 其中寄存器面积 (µm²) | {b_seq} | {o_seq} | {delta(b_seq, o_seq) if fnum(b_seq) else '+0.00%'} |")
+        rows.append(f"| ABC 静态时序延时 (ps, 估算) | {b_ps} | {o_ps} | {delta(b_ps, o_ps)} |")
+        rows.append(f"| 逻辑深度 (`ltp`, 仅作参考) | {bd} | {od} | {delta(bd, od)} |")
+    else:
+        rows.append(ui.fill(ui.get("report.row_depth"), base=bd, opt=od, delta=delta(bd, od)))
 
     L = [
         ui.get("report.title") + "\n",
         ui.fill(ui.get("report.generated_at"), ts=f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}") + "  ",
         ui.fill(ui.get("report.baseline_line"), baseline=baseline, top=top) + "\n",
+        f"评测口径: `{eval_mode}`\n",
         ui.get("report.section_scores") + "\n",
         ui.get("report.table_header"),
         ui.get("report.table_sep"),
-        ui.fill(ui.get("report.row_area"), base=ba, opt=oa, delta=delta(ba, oa)),
-        ui.fill(ui.get("report.row_depth"), base=bd, opt=od, delta=delta(bd, od)),
+        *rows,
         ui.fill(ui.get("report.row_equiv"), equiv=equiv) + "\n",
         ui.get("report.section_conclusion") + "\n",
     ]
@@ -208,22 +253,25 @@ def build_report(
             ui.fill(
                 ui.get("report.skip_state"),
                 area_state=ui.get("report.area_down") if area_ok else ui.get("report.area_not_down"),
-                depth_state=ui.get("report.depth_ok") if depth_ok else ui.get("report.depth_bad"),
+                depth_state=ui.get("report.depth_ok") if timing_ok else ui.get("report.depth_bad"),
             )
         )
     elif accepted:
-        L.append(ui.get("report.accept"))
+        L.append(ui.get("report.accept") if eval_mode != "full_sta" else "- ✅ **接受**：功能等价，完整面积下降，ABC 静态时序延时（ps）未恶化。")
     else:
         r = []
         if equiv != "PASS":
             r.append(ui.get("report.reason_equiv"))
         if not area_ok:
             r.append(ui.get("report.reason_area"))
-        if not depth_ok:
-            r.append(ui.get("report.reason_depth"))
+        if not timing_ok:
+            r.append("ABC 静态时序延时恶化" if eval_mode == "full_sta" else ui.get("report.reason_depth"))
         L.append(ui.get("report.reject_prefix") + ui.get("report.reject_sep").join(r) + ui.get("report.reject_suffix"))
 
-    L.append(ui.get("report.note_ltp"))
+    if eval_mode == "full_sta":
+        L.append("- 说明：采用 `synth -flatten; dfflibmap -liberty; abc -liberty -constr; opt_clean; stat -liberty`（`INV_X1 / 10 fF / WireLoad=none`）；延时为 ABC 静态时序估算，不含布局布线寄生与签核时钟树分析；`ltp` 仅作逻辑级数参考。")
+    else:
+        L.append(ui.get("report.note_ltp"))
     if equiv != "SKIP":
         src_used = equiv_tb
         token = ui.get("equiv.source_token")
@@ -254,6 +302,8 @@ def main() -> None:
         equiv_enable = cfg["equiv_enable"]
         equiv_tb = cfg["equiv_tb"]
         tb_file = ""
+        eval_mode = "full_sta"
+        constr_path = ""
     else:
         ap = argparse.ArgumentParser(
             description="opti_demo —— LLM 辅助 RTL 优化的最小闭环（跨平台入口）",
@@ -267,6 +317,8 @@ def main() -> None:
         ap.add_argument("--no-equiv", action="store_true")
         ap.add_argument("--equiv-tb", default=os.environ.get("EQUIV_TB", "file"))
         ap.add_argument("--tb-file", default="")
+        ap.add_argument("--eval-mode", default="full_sta", choices=["full_sta", "demo"])
+        ap.add_argument("--constr", default="")
         ap.add_argument("-v", "--verbose", action="store_true")
         ap.add_argument("-h", "--help", action="store_true")
         args, unknown = ap.parse_known_args()
@@ -287,6 +339,8 @@ def main() -> None:
         equiv_enable = (not args.no_equiv) and (os.environ.get("EQUIV_ENABLE", "1") != "0")
         equiv_tb = args.equiv_tb
         tb_file = args.tb_file
+        eval_mode = args.eval_mode
+        constr_path = args.constr
 
     if equiv_tb not in ("file", "llm", "auto"):
         print(ui.t("demo.invalid_equiv_tb", value=equiv_tb), file=sys.stderr)
@@ -358,8 +412,8 @@ def main() -> None:
 
     # ---- 1. 基线评分 ----
     log(ui.get("demo.step"), n=1, total=5, title=ui.get("demo.step1_title"))
-    base_area, base_depth = score_design(yosys_bin, lib_file, baseline, top, work_dir, "baseline")
-    log(ui.get("demo.baseline_result"), area=base_area, depth=base_depth)
+    base_metrics = score_design(yosys_bin, lib_file, baseline, top, work_dir, "baseline", eval_mode=eval_mode, constr_path=constr_path)
+    log(ui.get("demo.baseline_result"), area=base_metrics["area"], depth=base_metrics["depth"])
 
     # ---- 2. LLM 生成优化 RTL ----
     optimized = os.path.join(outdir, "optimized.v")
@@ -374,7 +428,10 @@ def main() -> None:
         "--out", optimized,
         "--raw", llm_response,
         "--env-file", os.path.join(SCRIPT_DIR, ".env"),
+        "--eval-mode", eval_mode,
     ]
+    if constr_path:
+        llm_cmd.extend(["--constr", constr_path])
     if getattr(args, "model", ""):
         llm_cmd.extend(["--model", args.model])
     llm_rc = subprocess.run(llm_cmd, env=child_env).returncode
@@ -412,15 +469,15 @@ def main() -> None:
 
     # ---- 4. 优化评分 ----
     log(ui.get("demo.step"), n=4, total=5, title=ui.get("demo.step4_title"))
-    opt_area, opt_depth = score_design(yosys_bin, lib_file, optimized, top, work_dir, "optimized")
-    log(ui.get("demo.opt_result"), area=opt_area, depth=opt_depth)
+    opt_metrics = score_design(yosys_bin, lib_file, optimized, top, work_dir, "optimized", eval_mode=eval_mode, constr_path=constr_path)
+    log(ui.get("demo.opt_result"), area=opt_metrics["area"], depth=opt_metrics["depth"])
 
     # ---- 5. 汇总报告 ----
     log(ui.get("demo.step"), n=5, total=5, title=ui.get("demo.step5_title"))
     report_path = os.path.join(outdir, "report.md")
     report_text = build_report(
-        report_path, baseline, top, base_area, base_depth,
-        opt_area, opt_depth, equiv, llm_response, eqlog, equiv_tb,
+        report_path, baseline, top, base_metrics, opt_metrics,
+        equiv, llm_response, eqlog, equiv_tb, eval_mode=eval_mode,
     )
     print(report_text)
 

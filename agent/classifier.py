@@ -244,12 +244,16 @@ def classify_circuit(
     clean_code = _strip_comments(rtl_source)
     code_no_ranges = re.sub(r"\[[^\]]*\]", "[]", clean_code)
 
-    # ---- Yosys cell area ratios ----
+    # ---- Yosys cell area ratios (normalize over combinational cells so DFF area doesn't dilute ratios) ----
     mux_area = 0.0
     xor_area = 0.0
     decode_area = 0.0
+    comb_total_area = 0.0
     for name, _cnt, area in top_cells:
         uname = name.upper()
+        if uname.startswith(("DFF", "DLH", "DLL", "SDFF", "TLAT")):
+            continue
+        comb_total_area += area
         if "MUX" in uname:
             mux_area += area
         elif re.search(r"XNOR|XOR|\bFA\b|FA_|HA_", uname):
@@ -257,7 +261,7 @@ def classify_circuit(
         elif re.search(r"NOR|NAND|AOI|OAI|AND|OR", uname):
             decode_area += area
 
-    denom = total_area if total_area > 0 else 1.0
+    denom = comb_total_area if comb_total_area > 0 else (total_area if total_area > 0 else 1.0)
     mux_ratio = mux_area / denom
     xor_ratio = xor_area / denom
     decode_ratio = decode_area / denom

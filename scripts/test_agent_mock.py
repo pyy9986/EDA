@@ -503,6 +503,162 @@ def test_scenarios() -> None:
             print(f"  - {rule_mode}: candidate generated, equivalence {rule_eq['status']} ({rule_eq['evidence']})")
         print("[PASS] v6c RTLIL arith v2: carry-in add fusion + Brent-Kung + abs-diff share")
 
+        # full_sta_local_arith low-fanout prefix variants + drop-one compare/subtract sweep knob.
+        assert "kogge-stone-arith" in local_opt.RTLIL_ARITH_RULES
+        assert "cmp-sub-drop-sweep" in local_opt.RTLIL_ARITH_RULES
+        assert "xsafe-share" in local_opt.XSAFE_NEAR_SEED_RECIPES
+        assert local_opt._is_local_near_seed(
+            175.826, 59, 176.624, 63, eval_mode="full_sta", delay_ps=356.1, base_delay_ps=337.61
+        )
+        assert not local_opt._is_local_near_seed(
+            177.0, 59, 176.624, 63, eval_mode="full_sta", delay_ps=356.1, base_delay_ps=337.61
+        )
+        full_sta_local_arith_rule_probes = [
+            (
+                "full_sta_local_arith_ks_arith_probe",
+                "kogge-stone-arith",
+                "module ks_arith_probe(input [15:0] a, input [15:0] b, output [15:0] y);\n"
+                "  assign y = a + b;\nendmodule\n",
+            ),
+            (
+                "full_sta_local_arith_bk_arith_probe",
+                "brent-kung-arith",
+                "module bk_arith_probe(input [15:0] a, input [15:0] b, output [16:0] y);\n"
+                "  assign y = a + b + 1'b1;\nendmodule\n",
+            ),
+            (
+                "full_sta_local_arith_drop_probe",
+                "drop-1",
+                "module drop_probe(input [7:0] a, input [7:0] b, output [7:0] d, output gt);\n"
+                "  assign gt = (a > b);\n  assign d = a - b;\nendmodule\n",
+            ),
+        ]
+        for tag, rule_mode, rule_src in full_sta_local_arith_rule_probes:
+            rdir = os.path.join(td, tag)
+            os.makedirs(rdir, exist_ok=True)
+            top_name = rule_src.split("module ")[1].split("(")[0].strip()
+            base_path = os.path.join(rdir, "base.v")
+            open(base_path, "w", encoding="utf-8").write(rule_src)
+            rule_cand = local_opt._generate_arith_candidate(
+                rule_src, rule_src, top_name, rule_mode, os.path.join(rdir, "gen")
+            )
+            assert rule_cand, f"{rule_mode} produced no candidate"
+            cand_path = os.path.join(rdir, "cand.v")
+            open(cand_path, "w", encoding="utf-8").write(rule_cand)
+            rule_eq = eda.check_equivalence(
+                gold_rtl=base_path, opt_rtl=cand_path, top=top_name,
+                equiv_dir=os.path.join(rdir, "equiv"), tb_file="",
+                equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+                enable_formal=True, formal_timeout=10,
+            )
+            assert rule_eq["status"] == "PASS", f"{rule_mode} equivalence failed: {rule_eq}"
+            print(f"  - {rule_mode}: candidate generated, equivalence {rule_eq['status']} ({rule_eq['evidence']})")
+        print("[PASS] full_sta_local_arith low-fanout prefix + drop-one compare/subtract coverage knob")
+
+        # full_sta_local_arith pipeline pre-add retiming + explicit-X lifting probes.
+        assert "preadd-retime" in local_opt.RTLIL_ARITH_RULES
+        preadd_src = (
+            "module preadd_pipe_probe(\n"
+            "  input clk, input rst, input [7:0] a, input [7:0] b, input cin,\n"
+            "  output reg [8:0] sum_q\n"
+            ");\n"
+            "  reg [7:0] a_r1, b_r1, a_r2, b_r2;\n"
+            "  wire [8:0] inner_sum = a_r2 + b_r2;\n"
+            "  always @(posedge clk or posedge rst) begin\n"
+            "    if (rst) begin\n"
+            "      a_r1 <= 8'd0; b_r1 <= 8'd0; a_r2 <= 8'd0; b_r2 <= 8'd0; sum_q <= 9'd0;\n"
+            "    end else begin\n"
+            "      a_r1 <= a; b_r1 <= b; a_r2 <= a_r1; b_r2 <= b_r1;\n"
+            "      sum_q <= inner_sum + cin;\n"
+            "    end\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        pdir = os.path.join(td, "full_sta_preadd_probe")
+        os.makedirs(pdir, exist_ok=True)
+        pbase = os.path.join(pdir, "base.v")
+        open(pbase, "w", encoding="utf-8").write(preadd_src)
+        pcand = local_opt._generate_arith_candidate(
+            preadd_src, preadd_src, "preadd_pipe_probe", "preadd-retime", os.path.join(pdir, "gen")
+        )
+        assert pcand, "preadd-retime produced no candidate"
+        pcand_path = os.path.join(pdir, "cand.v")
+        open(pcand_path, "w", encoding="utf-8").write(pcand)
+        peq = eda.check_equivalence(
+            gold_rtl=pbase, opt_rtl=pcand_path, top="preadd_pipe_probe",
+            equiv_dir=os.path.join(pdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="seq",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert peq["status"] == "PASS", f"preadd-retime equivalence failed: {peq}"
+        print(f"  - preadd-retime: candidate generated, equivalence {peq['status']} ({peq['evidence']})")
+
+        xlift_src = (
+            "module xlift_seq_probe(\n"
+            "  input clk, input rst, input en, input sel, input [3:0] d,\n"
+            "  output reg [3:0] y, output reg flag\n"
+            ");\n"
+            "  reg [3:0] mem_a, mem_b;\n"
+            "  always @(posedge clk) begin\n"
+            "    if (rst) begin\n"
+            "      mem_a <= 4'd0; mem_b <= 4'd0; y <= 4'd0; flag <= 1'b0;\n"
+            "    end else begin\n"
+            "      if (en) begin\n"
+            "        mem_a <= d;\n"
+            "        mem_b <= mem_a;\n"
+            "      end\n"
+            "      flag <= (mem_a == mem_b) & (en ^ sel);\n"
+            "      if (sel) y <= mem_a + mem_b;\n"
+            "      else y <= 4'hx;\n"
+            "    end\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        lifted = local_opt._lift_explicit_xz_source(xlift_src, "xlift_seq_probe")
+        assert lifted is not None, "_lift_explicit_xz_source returned None"
+        xdir = os.path.join(td, "full_sta_xlift_probe")
+        os.makedirs(xdir, exist_ok=True)
+        xbase = os.path.join(xdir, "base.v")
+        open(xbase, "w", encoding="utf-8").write(xlift_src)
+        xcand = local_opt._generate_xsafe_abc_candidate(
+            xlift_src, xlift_src, "xlift_seq_probe",
+            "xsafe-dc2-bal-rw", dict(local_opt.XSAFE_ABC_RECIPES)["xsafe-dc2-bal-rw"],
+            os.path.join(xdir, "gen"),
+        )
+        assert xcand, "lifted xsafe ABC produced no candidate"
+        assert "1'bx" in xcand, "lifted xsafe ABC failed to preserve explicit X literal"
+        xcand_path = os.path.join(xdir, "cand.v")
+        open(xcand_path, "w", encoding="utf-8").write(xcand)
+        xeq = eda.check_equivalence(
+            gold_rtl=xbase, opt_rtl=xcand_path, top="xlift_seq_probe",
+            equiv_dir=os.path.join(xdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="seq",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert xeq["status"] == "PASS", f"lifted xsafe equivalence failed: {xeq}"
+        print(f"  - xlift-xsafe: explicit X preserved, equivalence {xeq['status']} ({xeq['evidence']})")
+
+        # Guard against Yosys part-select / signed-decimal index restoration bugs.
+        synth_nl = (
+            "module dummy_nl(a, __xsafe_x, y);\n"
+            "  input a;\n"
+            "  input [3:0] __xsafe_x;\n"
+            "  output [3:0] y;\n"
+            "  wire [2:0] s = __xsafe_x['sd3:'sd1];\n"
+            "  wire b0 = __xsafe_x['sd0];\n"
+            "  assign y = a ? {s, b0} : __xsafe_x;\n"
+            "endmodule\n"
+        )
+        restored_nl = local_opt._restore_explicit_xz_netlist(
+            synth_nl, "dummy_nl", ["x", "0", "1", "z"], "__xsafe_x"
+        )
+        assert restored_nl is not None, "_restore_explicit_xz_netlist returned None on 'sd part-select"
+        assert "__xsafe_x" not in restored_nl, f"Unrestored __xsafe_x remained:\n{restored_nl}"
+        assert "{1'bz,1'b1,1'b0}" in restored_nl, f"Part-select mismatch:\n{restored_nl}"
+        assert "1'bx" in restored_nl, f"Single-bit mismatch:\n{restored_nl}"
+        print("  - xlift-restore: 'sd part-select, 'sd single-bit, and bare vector restored cleanly")
+        print("[PASS] full_sta_local_arith pre-add retiming + explicit-X lifting probes")
+
         # v6d sequential portfolio routing and generic directives.
         seq_state = {
             "enable_portfolio": True, "enable_seq_portfolio": True,
@@ -562,7 +718,11 @@ def test_scenarios() -> None:
                  baseline_metrics="", baseline_rtl="module demo_seq; endmodule\n",
                  portfolio_focus="seq_datapath_balance")
         )
-        assert "互斥分支/周期" in seq_prompt_b and "迟到控制信号" in seq_prompt_b
+        assert (
+            "互斥周期" in seq_prompt_b
+            and "保留并行加/减器" in seq_prompt_b
+            and "迟到控制信号" in seq_prompt_b
+        )
         print("[PASS] v6d seq portfolio: hard_seq routing + orthogonal directives")
 
         # v6d dynamic +1 bonus round bounds.
@@ -637,8 +797,108 @@ def test_scenarios() -> None:
         print("[PASS] v6d depth_fix hint: <=3 lines, only injected in depth_fix prompt")
         print("[PASS] v4_local_opt_and_patch: 反硬编码 + SEARCH/REPLACE + 0-Token 跨层优化全通过！")
 
+        # 11. full_sta end-to-end profiling, classifier, guardrails, prompts, and isolated CSV
+        print("\n=== [Test 11/11] full_sta_pipeline (完整面积 + ABC Liberty STA 统一主流程验证) ===")
+        for cname in ("case3", "case5"):
+            bp = os.path.join(ROOT_DIR, "case", cname, "rtl.v")
+            top = eda.detect_top(bp)
+            prof_sta = eda.synthesize_and_profile(
+                bp, top, os.path.join(td, f"sta_{cname}"), "base", eval_mode="full_sta"
+            )
+            assert prof_sta["ok"], f"{cname} full_sta failed: {prof_sta.get('error')}"
+            assert prof_sta["eval_mode"] == "full_sta"
+            assert prof_sta["delay_ps"] is not None and prof_sta["delay_ps"] > 0
+            assert prof_sta["n_timing_partitions"] == 1, prof_sta
+            assert prof_sta["unknown_cells"] == [], prof_sta["unknown_cells"]
+            if cname == "case5":
+                assert prof_sta["seq_area"] > 0, f"case5 seq_area should be > 0, got {prof_sta['seq_area']}"
+            print(
+                f"  - {cname} full_sta: area={prof_sta['area']:.3f} (seq={prof_sta['seq_area']:.2f}), "
+                f"delay={prof_sta['delay_ps']:.2f}ps, n_part={prof_sta['n_timing_partitions']}"
+            )
+
+        # Classifier hits expected archetypes across all 8 cases under full_sta (DFF-excluded ratios)
+        expected_cls = {
+            "case1": "A", "case2": "B", "case3": "C", "case4": "D",
+            "case5": "B", "case6": "E", "case7": "D", "case8": "E",
+        }
+        for cname, req_tag in expected_cls.items():
+            bp = os.path.join(ROOT_DIR, "case", cname, "rtl.v")
+            top = eda.detect_top(bp)
+            rtl_src = open(bp, encoding="utf-8", errors="replace").read()
+            prof_c = eda.synthesize_and_profile(
+                bp, top, os.path.join(td, f"cls_sta_{cname}"), "base", eval_mode="full_sta"
+            )
+            assert prof_c["ok"], f"{cname} full_sta cls synth failed"
+            cls_c = classifier.classify_circuit(
+                rtl_source=rtl_src,
+                circuit_type=prof_c["circuit_type"],
+                top_cells=prof_c.get("all_cells", prof_c["top_cells"]),
+                total_area=prof_c["area"],
+                depth=prof_c["depth"],
+                ltp_steps=prof_c.get("ltp_steps", []),
+            )
+            assert req_tag in cls_c["tags"], (
+                f"{cname} full_sta expected '{req_tag}', got {cls_c['tags']} (scores={cls_c['scores']})"
+            )
+
+        # full_sta delay_ps guardrails & near-best caching
+        assert eda.is_better_candidate(
+            90.0, 10, 100.0, 10, 10, base_area=100.0,
+            eval_mode="full_sta", cand_delay_ps=520.0, best_delay_ps=500.0, base_delay_ps=500.0,
+        )[0] is False
+        assert eda.is_better_candidate(
+            90.0, 10, 100.0, 10, 10, base_area=100.0,
+            eval_mode="full_sta", cand_delay_ps=495.0, best_delay_ps=500.0, base_delay_ps=500.0,
+        ) == (True, "area_improved")
+        assert eda.is_better_candidate(
+            94.0, 10, 95.0, 10, 10, base_area=100.0,
+            eval_mode="full_sta", cand_delay_ps=490.0, best_delay_ps=450.0, base_delay_ps=500.0,
+        ) == (False, "delay_regression_outweighs_area_gain")
+        assert eda.is_near_best_candidate(
+            90.0, 10, 100.0, 10, None, None,
+            eval_mode="full_sta", cand_delay_ps=550.0, base_delay_ps=500.0, near_best_delay_ps=None,
+        ) == (True, "first_near_best")
+
+        # Prompt injection under full_sta
+        sta_prompt = prompts.build_init_prompt({
+            "eval_mode": "full_sta",
+            "circuit_type": "seq",
+            "archetype_summary": "方向 E",
+            "archetype_tags": ["E"],
+            "base_summary": "delay_ps: 500.00 ps",
+            "baseline_rtl": "module demo_sta(input clk, output reg q); endmodule\n",
+            "strategy": "langgraph_sta",
+        })
+        assert "dfflibmap" in sta_prompt and "delay_ps" in sta_prompt and "OAI33_X1" in sta_prompt
+
+        # Isolated STA CSV writing without touching experiments/results.csv
+        tmp_csv = os.path.join(td, "results_sta_probe.csv")
+        st_sta: OptState = {
+            "case_name": "case5",
+            "baseline_path": os.path.join(ROOT_DIR, "case", "case5", "rtl.v"),
+            "outdir": os.path.join(td, "out_sta_c5"),
+            "work_dir": os.path.join(td, "work_sta_c5"),
+            "equiv_tb_mode": "auto",
+            "enable_formal": True,
+            "local_mode": "none",
+            "max_rounds": 0,
+            "max_repairs": 0,
+            "eval_mode": "full_sta",
+            "csv_path": tmp_csv,
+            "exp_tag": "mock_sta",
+            "strategy": "langgraph_sta",
+            "record_csv": True,
+            "start_time": time.time(),
+        }
+        res_sta = graph.run_single_case(st_sta)
+        assert res_sta["base_delay_ps"] is not None and res_sta["base_seq_area"] > 0
+        csv_txt = open(tmp_csv, encoding="utf-8").read()
+        assert "base_delay_ps" in csv_txt and "opt_delay_ps" in csv_txt and "base_seq_area" in csv_txt
+        print("[PASS] full_sta_pipeline: 综合/分类/护栏/Prompt/独立台账全部通过！")
+
     print("\n========================================================")
-    print("全部 10 项 LangGraph v4 闭环验收测试通过（0 Token 消耗）！")
+    print("全部 11 项 LangGraph 闭环验收测试通过（0 Token 消耗）！")
     print("========================================================")
 
 
