@@ -340,7 +340,10 @@ def run_v4e_pipeline(args) -> None:
         equiv_tb_mode = "file"
     tb_file = os.environ.get("EQUIV_TB_FILE", "")
 
-    if args.mock:
+    skill_mode = (getattr(args, "skill_mode", "off") or "off").strip()
+    if skill_mode == "off":
+        exp_db = ""
+    elif args.mock:
         exp_db = ""
     elif args.experience_db is not None:
         exp_db = args.experience_db
@@ -379,7 +382,7 @@ def run_v4e_pipeline(args) -> None:
         "formal_timeout": 12,
         "local_mode": args.local_mode,
         "experience_db": exp_db,
-        "skill_mode": "always",
+        "skill_mode": skill_mode,
         "record_csv": False,
         "eval_mode": eval_mode,
         "constr_path": constr_path,
@@ -449,7 +452,9 @@ def main():
     ap.add_argument("--max-rounds", type=int, default=2, help="最大主优化轮数（默认 2）")
     ap.add_argument("--max-repairs", type=int, default=1, help="单轮最大自修复次数（默认 1）")
     ap.add_argument("--experience-db", default=None,
-                    help="经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
+                    help="经验库 JSON 路径（仅 --skill-mode 非 off 时生效；传空串可禁用）")
+    ap.add_argument("--skill-mode", default="off", choices=["off", "always", "on_stall"],
+                    help="技能库注入模式（对齐主流程默认 off；可选 always / on_stall）")
     ap.add_argument("--eval-mode", default="full_sta", choices=["full_sta", "demo"],
                     help="综合与评估口径：full_sta=完整面积+ABC Liberty STA(默认) / demo=历史简化口径")
     ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径")

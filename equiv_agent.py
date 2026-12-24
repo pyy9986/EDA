@@ -91,7 +91,7 @@ def yosys_ports(rtl: str, top: str, yosys_bin: str = YOSYS_BIN) -> dict:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=tools.yosys_env(yosys_bin),
+            env=tools.yosys_env(yosys_bin, tmp_dir=os.path.join(td, "_tmp")),
         )
         if p.returncode != 0 or not os.path.isfile(jf):
             fail(ui.get("equiv.err_yosys_ports"), err=p.stderr[-400:])
@@ -233,16 +233,17 @@ def _parse_bmc_counterexample(output: str, out_names: list[str], bound: int) -> 
 
 def _run_yosys_script(script: str, timeout: int, yosys_bin: str = YOSYS_BIN) -> tuple[bool, int, str]:
     try:
-        p = subprocess.run(
-            [yosys_bin, "-p", script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=tools.yosys_env(yosys_bin),
-            timeout=timeout,
-        )
-        return True, p.returncode, p.stdout + "\n" + p.stderr
+        with tempfile.TemporaryDirectory(prefix="equiv_ys_tmp_") as td:
+            p = subprocess.run(
+                [yosys_bin, "-p", script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=tools.yosys_env(yosys_bin, tmp_dir=td),
+                timeout=timeout,
+            )
+            return True, p.returncode, p.stdout + "\n" + p.stderr
     except subprocess.TimeoutExpired:
         return False, -1, f"TIMEOUT after {timeout}s"
 
@@ -375,7 +376,7 @@ def _run_abc_comb_equiv(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=tools.yosys_env(yosys_bin),
+                env=tools.yosys_env(yosys_bin, tmp_dir=os.path.join(td, "_abc_tmp")),
                 timeout=min(6, max(1, env_timeout)),
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -707,7 +708,8 @@ def _run_smtbmc_seq_bmc(
         wl.append("    assert (!trigger_w);")
         wl.append("  end")
         wl.append("endmodule")
-        open(wrapper, "w", encoding="utf-8").write("\n".join(wl) + "\n")
+        with open(wrapper, "w", encoding="utf-8") as fh_w:
+            fh_w.write("\n".join(wl) + "\n")
 
         prep = (
             "read_verilog -sv {path}; hierarchy -top {top}; proc; flatten; opt; async2sync; "
@@ -894,7 +896,7 @@ def run_formal_equiv(
             gold_src = open(gold_rtl, encoding="utf-8", errors="replace").read()
         except Exception:
             gold_src = ""
-    if ports:
+    if ports and os.environ.get("EQUIV_NO_BMC", "0") != "1":
         bmc_verdict, bmc_src, bmc_details = _run_seq_bmc(
             gold_rtl, opt_rtl, top, out_names, ports, gold_src, env_timeout, yosys_bin,
             smt_bmc=smt_bmc,
@@ -924,25 +926,36 @@ def extract_code_block(text: str) -> str:
     return (blocks[-1] if blocks else text).strip()
 
 
-def run_sim(tb: str, rtl: str, vcd: str, workdir: str, label: str):
+def run_sim(tb: str, rtl: str, vcd: str, workdir: str, label: str, sim_timeout: int = 30):
     vvp = os.path.join(workdir, f"sim_{label}.vvp")
     inc = os.path.join(workdir, f"inc_{label}.log")
     vcd_arg = vcd.replace("\\", "/")
     cmd_cc = [IVERILOG_BIN, "-g2012", f'-DVCD_PATH="{vcd_arg}"', "-o", vvp, tb, rtl]
-    p1 = subprocess.run(cmd_cc, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        p1 = subprocess.run(
+            cmd_cc, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=sim_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, vcd, f"iverilog compile timed out after {sim_timeout}s"
     sim_log = p1.stdout + p1.stderr
     if p1.returncode != 0:
         return False, vcd, ui.fill(ui.get("equiv.err_compile"), log=sim_log[-600:])
-    p2 = subprocess.run(
-        [VVP_BIN, vvp],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=workdir,
-    )
+    try:
+        p2 = subprocess.run(
+            [VVP_BIN, vvp],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=workdir,
+            timeout=sim_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, vcd, f"vvp simulation timed out after {sim_timeout}s (possible combinational loop)"
     sim_log += p2.stdout + p2.stderr
-    open(inc, "w", encoding="utf-8").write(sim_log)
+    with open(inc, "w", encoding="utf-8") as fh_inc:
+        fh_inc.write(sim_log)
     if p2.returncode != 0:
         return False, vcd, ui.fill(ui.get("equiv.err_vvp"), log=sim_log[-600:])
     if not os.path.isfile(vcd):

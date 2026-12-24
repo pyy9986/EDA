@@ -895,7 +895,167 @@ def test_scenarios() -> None:
         assert res_sta["base_delay_ps"] is not None and res_sta["base_seq_area"] > 0
         csv_txt = open(tmp_csv, encoding="utf-8").read()
         assert "base_delay_ps" in csv_txt and "opt_delay_ps" in csv_txt and "base_seq_area" in csv_txt
-        print("[PASS] full_sta_pipeline: 综合/分类/护栏/Prompt/独立台账全部通过！")
+
+        # Step-1 regression checks: stime branch-jump filter, llm_agent default skill_mode=off,
+        # run_demo interactive variable safety, and serial-vs-parallel local_opt determinism.
+        fake_stime = (
+            'ABC: WireLoad = "none"  Gates = 665 ( 11.9 %)   Cap = 4.4 ff ( 4.2 %)   '
+            'Area = 802.79 ( 88.7 %)   Delay = 2657.55 ps  ( 27.7 %)\n'
+            'ABC: Path  0 -- 8 : 0 1 pi A = 0.00 Df = 8.7 -5.0 ps S = 10.2 ps Cin = 0.0 ff Cout = 3.4 ff Cmax = 0.0 ff G = 0\n'
+            'ABC: Path  1 -- 44 : 1 7 BUF_X4 A = 1.86 Df = 34.2 -5.4 ps S = 10.8 ps Cin = 3.2 ff Cout = 13.5 ff Cmax = 242.3 ff G = 409\n'
+            'ABC: Path  2 -- 61 : 1 8 INV_X2 A = 0.80 Df = 60.3 -7.5 ps S = 25.0 ps Cin = 3.1 ff Cout = 19.6 ff Cmax = 121.5 ff G = 615\n'
+            'ABC: Path  3 -- 493 : 2 2 XNOR2_X1 A = 1.60 Df =1847.5 -15.4 ps S = 26.8 ps Cin = 2.3 ff Cout = 3.5 ff Cmax = 26.0 ff G = 137\n'
+            'ABC: Path  4 -- 495 : 3 2 NOR3_X1 A = 1.06 Df =1895.7 -32.5 ps S = 38.4 ps Cin = 1.6 ff Cout = 3.4 ff Cmax = 16.0 ff G = 194\n'
+            'ABC: Start-point = pi7 (\\B [4]).  End-point = po3 (\\odd [3]).\n'
+        )
+        parsed_t = eda._parse_abc_timing(fake_stime)
+        assert len(parsed_t["crit_branch_jumps"]) == 1, parsed_t
+        assert parsed_t["crit_branch_jumps"][0]["gate"] == "XNOR2_X1", parsed_t
+        assert all(d["gate"] != "XNOR2_X1" for d in parsed_t["crit_delay_hotspots"]), parsed_t
+        assert "合流支路跳变" in parsed_t["crit_path_summary"], parsed_t["crit_path_summary"]
+
+        llm_src = open(os.path.join(ROOT_DIR, "llm_agent.py"), encoding="utf-8").read()
+        assert '--skill-mode", default="off"' in llm_src, "llm_agent.py must default to --skill-mode off"
+        demo_src = open(os.path.join(ROOT_DIR, "run_demo.py"), encoding="utf-8").read()
+        assert 'getattr(args, "model"' not in demo_src, "run_demo.py interactive branch must not reference args"
+
+        # Verify serial (workers=1) and parallel (workers=4) local_opt match deterministically on case3.
+        prev_workers = os.environ.get("OPTI_LOCAL_WORKERS")
+        try:
+            det_results = {}
+            for w_val in ("1", "4"):
+                os.environ["OPTI_LOCAL_WORKERS"] = w_val
+                st_det: OptState = {
+                    "case_name": "case3",
+                    "baseline_path": os.path.join(ROOT_DIR, "case", "case3", "rtl.v"),
+                    "outdir": os.path.join(td, f"out_det_w{w_val}"),
+                    "work_dir": os.path.join(td, f"work_det_w{w_val}"),
+                    "equiv_tb_mode": "auto",
+                    "enable_formal": True,
+                    "local_mode": "full",
+                    "max_rounds": 0,
+                    "max_repairs": 0,
+                    "eval_mode": "full_sta",
+                    "exp_tag": f"mock_det_w{w_val}",
+                    "strategy": "langgraph_sta",
+                    "record_csv": False,
+                    "start_time": time.time(),
+                }
+                det_results[w_val] = graph.run_single_case(st_det)
+            assert det_results["1"]["accepted"] == det_results["4"]["accepted"] is True
+            assert abs(det_results["1"]["best_area"] - det_results["4"]["best_area"]) < 1e-6
+            assert abs(det_results["1"]["best_delay_ps"] - det_results["4"]["best_delay_ps"]) < 1e-6
+            print(
+                f"  - serial vs parallel determinism: area={det_results['4']['best_area']:.3f}, "
+                f"delay={det_results['4']['best_delay_ps']:.2f}ps (exact match)"
+            )
+        finally:
+            if prev_workers is None:
+                os.environ.pop("OPTI_LOCAL_WORKERS", None)
+            else:
+                os.environ["OPTI_LOCAL_WORKERS"] = prev_workers
+        # Step-2 regression checks: generalized preadd-retime (sync-reset + enable + commutative cin+inner)
+        # and full_sta-aware ABC recipes + ablation hook.
+        assert set(local_opt.XSAFE_STA_AWARE_RECIPES) == {"xsafe-cmos-dch", "xsafe-gates-mfs", "xsafe-synch2"}
+        prev_abl = os.environ.get("OPTI_LOCAL_ABLATION")
+        try:
+            os.environ["OPTI_LOCAL_ABLATION"] = "no_sta_recipes"
+            abl_names = {n for n, _ in local_opt._active_abc_recipes()}
+            assert not (abl_names & set(local_opt.XSAFE_STA_AWARE_RECIPES)), abl_names
+            os.environ.pop("OPTI_LOCAL_ABLATION", None)
+            full_names = {n for n, _ in local_opt._active_abc_recipes()}
+            assert set(local_opt.XSAFE_STA_AWARE_RECIPES) <= full_names, full_names
+        finally:
+            if prev_abl is None:
+                os.environ.pop("OPTI_LOCAL_ABLATION", None)
+            else:
+                os.environ["OPTI_LOCAL_ABLATION"] = prev_abl
+
+        sdffe_preadd_src = (
+            "module preadd_sdffe_probe(\n"
+            "  input clk, input rst, input en, input [7:0] a, input [7:0] b, input cin,\n"
+            "  output reg [8:0] sum_q\n"
+            ");\n"
+            "  reg [7:0] a_r1, b_r1, a_r2, b_r2;\n"
+            "  wire [8:0] inner_sum = a_r2 + b_r2;\n"
+            "  always @(posedge clk) begin\n"
+            "    if (rst) begin\n"
+            "      a_r1 <= 8'd0; b_r1 <= 8'd0; a_r2 <= 8'd0; b_r2 <= 8'd0; sum_q <= 9'd0;\n"
+            "    end else if (en) begin\n"
+            "      a_r1 <= a; b_r1 <= b; a_r2 <= a_r1; b_r2 <= b_r1;\n"
+            "      sum_q <= cin + inner_sum;\n"
+            "    end\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        sdir = os.path.join(td, "step2_preadd_sdffe_probe")
+        os.makedirs(sdir, exist_ok=True)
+        sbase = os.path.join(sdir, "base.v")
+        open(sbase, "w", encoding="utf-8").write(sdffe_preadd_src)
+        scand = local_opt._generate_arith_candidate(
+            sdffe_preadd_src, sdffe_preadd_src, "preadd_sdffe_probe", "preadd-retime",
+            os.path.join(sdir, "gen"),
+        )
+        assert scand, "preadd-retime must generalize to sync-reset + enable ($sdffe) and commutative cin+inner"
+        scand_path = os.path.join(sdir, "cand.v")
+        open(scand_path, "w", encoding="utf-8").write(scand)
+        seq_eq = eda.check_equivalence(
+            gold_rtl=sbase, opt_rtl=scand_path, top="preadd_sdffe_probe",
+            equiv_dir=os.path.join(sdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="seq",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert seq_eq["status"] == "PASS", f"sdffe preadd-retime equiv failed: {seq_eq}"
+        bp_s = eda.synthesize_and_profile(sbase, "preadd_sdffe_probe", os.path.join(sdir, "pb"), "base", eval_mode="full_sta")
+        op_s = eda.synthesize_and_profile(scand_path, "preadd_sdffe_probe", os.path.join(sdir, "po"), "opt", eval_mode="full_sta")
+        assert bp_s["ok"] and op_s["ok"] and op_s["seq_area"] < bp_s["seq_area"], (bp_s, op_s)
+        print(
+            f"  - generalized preadd-retime ($sdffe + commutative): seq_area {bp_s['seq_area']:.2f}->"
+            f"{op_s['seq_area']:.2f}, equiv={seq_eq['status']} ({seq_eq['evidence']})"
+        )
+        # Step-3 regression checks: compact prompt deduplication, bare prompt ablation,
+        # widened high-area-gain near_best rescue window, and ARES skip-LLM gate.
+        p_state = {
+            "eval_mode": "full_sta",
+            "circuit_type": "seq",
+            "archetype_summary": "方向 E",
+            "archetype_tags": ["E", "B"],
+            "base_area": 400.0,
+            "base_seq_area": 160.0,
+            "base_summary": "delay_ps: 500.00 ps",
+            "baseline_rtl": "module demo_p3(input clk, output reg q); endmodule\n",
+            "strategy": "langgraph_sta",
+        }
+        prev_cp = os.environ.get("OPTI_COMPACT_PROMPT")
+        prev_bp = os.environ.get("OPTI_BARE_PROMPT")
+        try:
+            os.environ["OPTI_COMPACT_PROMPT"] = "0"
+            os.environ["OPTI_BARE_PROMPT"] = "0"
+            verbose_p = prompts.build_init_prompt(p_state)
+            os.environ["OPTI_COMPACT_PROMPT"] = "1"
+            compact_p = prompts.build_init_prompt(p_state)
+            os.environ["OPTI_BARE_PROMPT"] = "1"
+            bare_p = prompts.build_init_prompt(p_state)
+            assert len(compact_p) < len(verbose_p) * 0.80, (len(compact_p), len(verbose_p))
+            assert len(bare_p) < len(compact_p), (len(bare_p), len(compact_p))
+            assert "OAI33_X1" in compact_p and "delay_ps" in compact_p
+        finally:
+            if prev_cp is None:
+                os.environ.pop("OPTI_COMPACT_PROMPT", None)
+            else:
+                os.environ["OPTI_COMPACT_PROMPT"] = prev_cp
+            if prev_bp is None:
+                os.environ.pop("OPTI_BARE_PROMPT", None)
+            else:
+                os.environ["OPTI_BARE_PROMPT"] = prev_bp
+        assert eda.is_near_best_candidate(
+            95.0, 10, 100.0, 10, None, None,
+            eval_mode="full_sta", cand_delay_ps=630.0, base_delay_ps=500.0, near_best_delay_ps=None,
+        )[0] is True  # +26% delay accepted into rescue window when area cut >= 3%
+        assert graph._ares_skip_llm_enabled({}) is True
+        assert graph._ares_skip_llm_enabled({"ares_skip_llm": False}) is False
+        assert graph._ares_skip_llm_enabled({"ares_skip_llm": True}) is True
+        print("[PASS] full_sta_pipeline: 综合/分类/护栏/Prompt/独立台账/Step1-3回归全部通过！")
 
     print("\n========================================================")
     print("全部 11 项 LangGraph 闭环验收测试通过（0 Token 消耗）！")

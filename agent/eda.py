@@ -20,6 +20,10 @@ _SLOW_GATE_BASES = (
     "OAI33", "AOI33", "AOI222", "OAI222", "AOI221", "OAI221",
     "OAI211", "AOI211", "NOR4", "NAND4", "FA", "HA",
 )
+# Nangate45 typical single-stage gate delay stays well below 250 ps; a larger
+# arrival-time jump between adjacent ABC `stime -p` lines indicates a side-branch
+# convergence point where another input arrives much later, not that gate's own delay.
+_MAX_SINGLE_GATE_DELAY_PS = 250.0
 # Backwards-compatible alias (legacy code may reference this name).
 _SLOW_GATE_NAMES = _SLOW_GATE_BASES
 
@@ -134,6 +138,7 @@ def _empty_timing() -> dict[str, Any]:
         "crit_slow_gates": {},
         "crit_path_gate_top": [],
         "crit_delay_hotspots": [],
+        "crit_branch_jumps": [],
         "crit_start_lines": [],
         "crit_end_lines": [],
     }
@@ -200,6 +205,7 @@ def _parse_abc_timing(stdout: str, rtl_source: str = "") -> dict[str, Any]:
     gate_counts: dict[str, int] = {}
     slow_counts: dict[str, int] = {}
     delay_by_gate: dict[str, list[float]] = {}
+    branch_jumps: list[dict[str, Any]] = []
     prev_df: float | None = None
     for step in all_steps:
         gate = str(step["gate"])
@@ -217,9 +223,18 @@ def _parse_abc_timing(stdout: str, rtl_source: str = "") -> dict[str, Any]:
         if df is not None:
             base_df = float(prev_df) if prev_df is not None else 0.0
             inc = max(0.0, float(df) - base_df)
-            bucket = delay_by_gate.setdefault(gate, [0.0, 0.0])
-            bucket[0] += inc
-            bucket[1] += 1.0
+            if inc > _MAX_SINGLE_GATE_DELAY_PS:
+                branch_jumps.append({
+                    "path": int(step.get("path") or 0),
+                    "gate": gate,
+                    "prev_df_ps": round(base_df, 2),
+                    "df_ps": round(float(df), 2),
+                    "jump_ps": round(inc, 2),
+                })
+            else:
+                bucket = delay_by_gate.setdefault(gate, [0.0, 0.0])
+                bucket[0] += inc
+                bucket[1] += 1.0
             prev_df = float(df)
 
     crit_start = ""
@@ -259,6 +274,12 @@ def _parse_abc_timing(stdout: str, rtl_source: str = "") -> dict[str, Any]:
             f"{d['gate']} +{d['delay_ps']:.1f} ps×{d['stages']}" for d in delay_hot_list
         )
         lines_out.append(f"延迟增量热点: {dh_txt}")
+    if branch_jumps:
+        bj_txt = ", ".join(
+            f"Path#{b['path']} {b['gate']} +{b['jump_ps']:.1f} ps({b['prev_df_ps']:.1f}->{b['df_ps']:.1f})"
+            for b in branch_jumps[:2]
+        )
+        lines_out.append(f"合流支路跳变（另一输入迟到，非单门延迟）: {bj_txt}")
     if crit_start or crit_end:
         lines_out.append(f"端点: {crit_start or '?'} -> {crit_end or '?'}")
 
@@ -285,6 +306,7 @@ def _parse_abc_timing(stdout: str, rtl_source: str = "") -> dict[str, Any]:
         "crit_slow_gates": slow_counts,
         "crit_path_gate_top": [[g, n] for g, n in gate_top],
         "crit_delay_hotspots": delay_hot_list,
+        "crit_branch_jumps": branch_jumps,
         "crit_start_lines": start_lines,
         "crit_end_lines": end_lines,
     }
@@ -440,11 +462,9 @@ def synthesize_and_profile(
     # processes sharing the system-wide directory can observe each other's
     # half-written state ("Directive outside a model"), so every profiling
     # invocation gets a private directory under its own run work_dir.
-    yosys_tmp = os.path.abspath(os.path.join(work_dir, "_yosys_tmp"))
-    os.makedirs(yosys_tmp, exist_ok=True)
-    child_env = tools.yosys_env(yosys_bin)
-    child_env["TEMP"] = yosys_tmp
-    child_env["TMP"] = yosys_tmp
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(tag or "run"))
+    yosys_tmp = os.path.abspath(os.path.join(work_dir, f"_yosys_tmp_{safe_tag}"))
+    child_env = tools.yosys_env(yosys_bin, tmp_dir=yosys_tmp)
     try:
         proc = subprocess.run(
             [yosys_bin, "-p", ys_cmd],
@@ -819,7 +839,13 @@ def is_near_best_candidate(
 ) -> tuple[bool, str]:
     """Check whether a verified candidate merits Pareto caching for targeted timing/depth fix."""
     if eval_mode == "full_sta" and cand_delay_ps is not None and base_delay_ps is not None:
-        if cand_delay_ps <= base_delay_ps + 1e-6 or cand_delay_ps > base_delay_ps * (1.0 + delay_margin_ratio):
+        # Allow a slightly wider rescue window (up to +30% delay) when the candidate
+        # brings a substantial >=3% area cut over current best, so Mini Cross-Layer
+        # Rescue can pull high-value architectural rewrites back under base_delay_ps.
+        eff_margin = delay_margin_ratio
+        if cand_area <= best_area * 0.97:
+            eff_margin = max(eff_margin, 0.30)
+        if cand_delay_ps <= base_delay_ps + 1e-6 or cand_delay_ps > base_delay_ps * (1.0 + eff_margin):
             return False, "delay_out_of_near_window"
         if cand_area >= best_area * 0.995:
             return False, "area_not_better_enough"

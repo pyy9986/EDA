@@ -98,6 +98,24 @@ def _ares_fast_stop_enabled() -> bool:
     return _env_flag("OPTI_ARES_FAST_STOP", True)
 
 
+def _ares_skip_llm_enabled(state: OptState) -> bool:
+    """ARES zero-token saturation gate: skip R1 LLM when local already strong/saturated."""
+    if "ares_skip_llm" in state and state.get("ares_skip_llm") is not None:
+        return bool(state["ares_skip_llm"])
+    return _env_flag("OPTI_ARES_SKIP_LLM", True)
+
+
+def _effective_llm_samples(state: OptState) -> int:
+    n = int(state.get("llm_samples") or 1)
+    raw = os.environ.get("OPTI_LLM_SAMPLES", "").strip()
+    if raw:
+        try:
+            n = max(n, int(raw))
+        except ValueError:
+            pass
+    return max(1, min(5, n))
+
+
 def _pending_stall_skill_escalation(state: OptState) -> bool:
     """Keep one R2 slot when on_stall is waiting to inject a library after R1."""
     return (
@@ -211,6 +229,23 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         if int(state.get("max_rounds", 3)) <= 0:
             model_name = f"local-{local_mode}"
             stop_reason = f"local_only ({local_mode})"
+        elif _ares_skip_llm_enabled(state) and not state.get("mock_mode"):
+            area_gain = (prof["area"] - best_area) / prof["area"] if prof["area"] > 0 else 0.0
+            if eval_mode == "full_sta" and prof.get("delay_ps") and best_delay_ps is not None:
+                delay_gain = (float(prof["delay_ps"]) - float(best_delay_ps)) / float(prof["delay_ps"])
+            else:
+                delay_gain = (prof["depth"] - best_depth) / prof["depth"] if prof["depth"] > 0 else 0.0
+            if prof["circuit_type"] == "comb" and prof["area"] < 60.0 and not accepted:
+                model_name = f"local-{local_mode}"
+                stop_reason = "ares_skip_small_comb_saturated"
+                _log(f"[{state.get('case_name', top)}] ARES skip LLM ({stop_reason}, 0 tokens)")
+            elif accepted and area_gain >= 0.03 and delay_gain >= 0.02:
+                model_name = f"local-{local_mode}"
+                stop_reason = "ares_skip_local_strong"
+                _log(
+                    f"[{state.get('case_name', top)}] ARES skip LLM ({stop_reason}: "
+                    f"area -{area_gain*100:.2f}%, timing -{delay_gain*100:.2f}%, 0 tokens)"
+                )
 
     return {
         "eval_mode": eval_mode,
@@ -562,7 +597,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             state["top"],
             state["work_dir"],
             tag=btag,
-            timeout=min(4 if eval_mode == "full_sta" else 2, int(state.get("eda_timeout", 120))),
+            timeout=min(25 if eval_mode == "full_sta" else 15, int(state.get("eda_timeout", 120))),
             eval_mode=eval_mode,
             constr_path=constr_path,
         )
@@ -792,8 +827,282 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     return out
 
 
+def _run_best_of_n_optimize(
+    state: OptState,
+    cfg: dict[str, Any],
+    prompt: str,
+    patch_base: str,
+    n_samples: int,
+) -> dict[str, Any]:
+    """Sample N diverse LLM candidates, prescreen with 1s Yosys, and verify only the best."""
+    case_name = state.get("case_name", state.get("top", ""))
+    mode = state.get("action_mode", "init")
+    r_idx = int(state.get("round_idx", 1))
+    rep_idx = int(state.get("repair_idx", 0))
+    base_area = float(state.get("base_area", 0.0))
+    base_depth = int(state.get("base_depth", 0))
+    best_area = float(state.get("best_area", base_area))
+    best_depth = int(state.get("best_depth", base_depth))
+    eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    constr_path = str(state.get("constr_path", "") or "")
+    base_delay_ps = state.get("base_delay_ps")
+    best_delay_ps = state.get("best_delay_ps")
+    seen = list(state.get("seen_digests") or [])
+    seen_fps: set[tuple[Any, ...]] = set()
+    temps = [0.25, 0.50, 0.70, 0.80, 0.85]
+
+    add_p = 0
+    add_c = 0
+    add_t = 0
+    add_calls = 0
+    model_used = state.get("model_name") or cfg.get("model") or "-"
+    samples: list[dict[str, Any]] = []
+
+    for s_idx in range(n_samples):
+        s_temp = temps[min(s_idx, len(temps) - 1)]
+        stag = f"r{r_idx}_fix{rep_idx}_s{s_idx + 1}"
+        _log(f"[{case_name}] Best-of-{n_samples} sample #{s_idx + 1}/{n_samples} ({stag}, T={s_temp:.2f}) ...")
+        try:
+            resp = llm_client.call_llm_with_usage(
+                prompt=prompt,
+                cfg=cfg,
+                temperature=s_temp,
+                timeout=int(state.get("llm_timeout", 300)),
+                mock_mode=state.get("mock_mode", ""),
+                mock_ctx={
+                    "top": state.get("top", ""),
+                    "baseline_rtl": state.get("baseline_rtl", ""),
+                    "round_idx": r_idx,
+                    "repair_idx": rep_idx,
+                    "action_mode": mode,
+                },
+            )
+        except Exception as e:  # noqa: BLE001
+            _log(f"[{case_name}] Sample #{s_idx + 1} LLM error: {e}")
+            samples.append({
+                "idx": s_idx, "stag": stag, "raw": "", "code": "", "cand_path": "",
+                "extract_ok": False, "synth_ok": False, "verified_ok": False,
+                "is_better": False, "is_near": False, "fail_stage": "llm_error",
+                "status": "LLM_ERR", "error": str(e), "prof": None,
+                "equiv_status": "ERROR", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+                "tokens": 0,
+            })
+            continue
+
+        model_used = resp.get("model") or model_used
+        raw_text = resp["content"]
+        with open(os.path.join(state["work_dir"], f"{stag}_raw.md"), "w", encoding="utf-8") as fh:
+            fh.write(raw_text)
+        stok = int(resp["total_tokens"])
+        add_p += int(resp["prompt_tokens"])
+        add_c += int(resp["completion_tokens"])
+        add_t += stok
+        add_calls += 1
+
+        ok, code, err_msg = llm_client.apply_search_replace_safe(patch_base, raw_text, state.get("top", ""))
+        if not ok:
+            samples.append({
+                "idx": s_idx, "stag": stag, "raw": raw_text, "code": "", "cand_path": "",
+                "extract_ok": False, "synth_ok": False, "verified_ok": False,
+                "is_better": False, "is_near": False, "fail_stage": "extract",
+                "status": "EXTRACT_FAIL", "error": err_msg, "prof": None,
+                "equiv_status": "ERROR", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+                "tokens": stok,
+            })
+            continue
+
+        digest = _struct_digest(code)
+        if digest in seen:
+            samples.append({
+                "idx": s_idx, "stag": stag, "raw": raw_text, "code": code, "cand_path": "",
+                "extract_ok": True, "synth_ok": False, "verified_ok": False,
+                "is_better": False, "is_near": False, "fail_stage": "duplicate",
+                "status": "DUP_SKIP", "error": "结构重复，跳过预筛", "prof": None,
+                "equiv_status": "SKIP", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+                "tokens": stok,
+            })
+            continue
+        seen.append(digest)
+
+        cand_path = os.path.join(state["work_dir"], f"{stag}_cand.v")
+        with open(cand_path, "w", encoding="utf-8") as fh:
+            fh.write(code.rstrip() + "\n")
+
+        syn_ok, syn_err = eda.quick_syntax_check(cand_path)
+        if not syn_ok:
+            samples.append({
+                "idx": s_idx, "stag": stag, "raw": raw_text, "code": code, "cand_path": cand_path,
+                "extract_ok": True, "synth_ok": False, "verified_ok": False,
+                "is_better": False, "is_near": False, "fail_stage": "synthesis",
+                "status": "SYNTH_FAIL", "error": syn_err, "prof": None,
+                "equiv_status": "ERROR", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+                "tokens": stok,
+            })
+            continue
+
+        prof = eda.synthesize_and_profile(
+            cand_path, state["top"], state["work_dir"], tag=stag,
+            timeout=min(30, int(state.get("eda_timeout", 120))),
+            eval_mode=eval_mode, constr_path=constr_path,
+        )
+        if not prof["ok"]:
+            samples.append({
+                "idx": s_idx, "stag": stag, "raw": raw_text, "code": code, "cand_path": cand_path,
+                "extract_ok": True, "synth_ok": False, "verified_ok": False,
+                "is_better": False, "is_near": False, "fail_stage": "synthesis",
+                "status": "SYNTH_FAIL", "error": prof["error"], "prof": None,
+                "equiv_status": "ERROR", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+                "tokens": stok,
+            })
+            continue
+
+        fp = _ppa_fingerprint(prof)
+        if fp in seen_fps:
+            samples.append({
+                "idx": s_idx, "stag": stag, "raw": raw_text, "code": code, "cand_path": cand_path,
+                "extract_ok": True, "synth_ok": True, "verified_ok": False,
+                "is_better": False, "is_near": False, "fail_stage": "prescreen",
+                "status": "DUP_SKIP", "error": "PPA 指纹重复", "prof": prof,
+                "equiv_status": "SKIP", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+                "tokens": stok,
+            })
+            continue
+        seen_fps.add(fp)
+
+        is_better, b_reason = eda.is_better_candidate(
+            prof["area"], prof["depth"], best_area, best_depth, base_depth, base_area=base_area,
+            eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
+            best_delay_ps=best_delay_ps, base_delay_ps=base_delay_ps,
+        )
+        is_near, n_reason = eda.is_near_best_candidate(
+            prof["area"], prof["depth"], best_area, base_depth,
+            float(state.get("near_best_area")) if state.get("near_best_rtl") else None,
+            int(state.get("near_best_depth")) if state.get("near_best_rtl") else None,
+            eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
+            base_delay_ps=base_delay_ps, near_best_delay_ps=state.get("near_best_delay_ps"),
+        )
+        samples.append({
+            "idx": s_idx, "stag": stag, "raw": raw_text, "code": code, "cand_path": cand_path,
+            "extract_ok": True, "synth_ok": True, "verified_ok": False,
+            "is_better": is_better, "is_near": is_near,
+            "fail_stage": "" if (is_better or is_near) else "prescreen",
+            "status": "CAND" if (is_better or is_near) else "PRESCREEN_SKIP",
+            "error": "" if (is_better or is_near) else b_reason,
+            "prof": prof,
+            "equiv_status": "SKIP", "equiv_log": "", "equiv_src": "", "equiv_evidence": "",
+            "tokens": stok,
+        })
+
+    # Verify promising candidates (better first, then near_best) ranked by weighted PPA.
+    def _sample_rank(it: dict[str, Any]) -> tuple[Any, ...]:
+        prof = it.get("prof")
+        if not prof:
+            return (9, 1e9, 1e9, it["idx"])
+        area = float(prof["area"])
+        d_ps = float(prof.get("delay_ps") or 0.0)
+        area_gain = (base_area - area) / base_area if base_area > 0 else 0.0
+        delay_gain = (
+            (float(base_delay_ps) - d_ps) / max(1.0, float(base_delay_ps))
+            if (eval_mode == "full_sta" and base_delay_ps) else 0.0
+        )
+        if it["is_better"]:
+            return (0, -(0.5 * area_gain + 0.3 * delay_gain), area, it["idx"])
+        if it["is_near"]:
+            return (1, area, d_ps, it["idx"])
+        return (2, area, d_ps, it["idx"])
+
+    ordered = sorted(samples, key=_sample_rank)
+    winner = ordered[0]
+    for cand in ordered:
+        if not (cand["is_better"] or cand["is_near"]):
+            continue
+        eq = eda.check_equivalence(
+            gold_rtl=state["baseline_path"],
+            opt_rtl=cand["cand_path"],
+            top=state["top"],
+            equiv_dir=os.path.join(state["work_dir"], f"equiv_{cand['stag']}"),
+            tb_file=state.get("tb_file", ""),
+            equiv_tb_mode=state.get("equiv_tb_mode", "file"),
+            env_file=state.get("env_file", ".env"),
+            timeout=int(state.get("eda_timeout", 120)),
+            circuit_type=state.get("circuit_type", "auto"),
+            enable_formal=bool(state.get("enable_formal", True)),
+            formal_timeout=int(state.get("formal_timeout", 12)),
+        )
+        cand["equiv_status"] = eq["status"]
+        cand["equiv_log"] = eq["log_path"]
+        cand["equiv_src"] = eq["tb_source"]
+        cand["equiv_evidence"] = eq.get("evidence", "")
+        if eq["ok"]:
+            cand["verified_ok"] = True
+            cand["status"] = eq["status"]
+            cand["fail_stage"] = ""
+            cand["error"] = ""
+            winner = cand
+            _log(
+                f"[{case_name}] Best-of-{n_samples} verified winner {cand['stag']}: "
+                f"area={cand['prof']['area']:.3f}, delay={cand['prof'].get('delay_ps')} ({eq['tb_source']})"
+            )
+            break
+        cand["fail_stage"] = "equiv"
+        cand["status"] = f"EQUIV_{eq['status']}"
+        cand["error"] = eq["summary"]
+
+    history = list(state.get("history", []))
+    for item in samples:
+        if item is winner:
+            continue
+        prof = item.get("prof")
+        history.append({
+            "round": r_idx,
+            "repair": rep_idx,
+            "mode": f"sample_{item['idx'] + 1}",
+            "area": prof["area"] if prof else None,
+            "depth": prof["depth"] if prof else None,
+            "delay_ps": prof.get("delay_ps") if prof else None,
+            "status": item["status"],
+            "tokens": item["tokens"],
+            "note": f"Best-of-{n_samples} 淘汰: {eda.summarize_error_note(item['fail_stage'], item['error'])}"
+            if item["error"] else f"Best-of-{n_samples} 淘汰",
+        })
+
+    wprof = winner.get("prof")
+    out: dict[str, Any] = {
+        "model_name": model_used,
+        "preverified": True,
+        "seen_digests": seen,
+        "last_prompt": prompt,
+        "last_raw_response": winner["raw"],
+        "candidate_rtl": winner["code"],
+        "candidate_path": winner["cand_path"],
+        "candidate_ok": winner["verified_ok"],
+        "fail_stage": winner["fail_stage"],
+        "last_error": winner["error"],
+        "equiv_status": winner["equiv_status"],
+        "equiv_log_path": winner["equiv_log"],
+        "equiv_tb_source": winner["equiv_src"],
+        "candidate_equiv_evidence": winner["equiv_evidence"],
+        "history": history,
+        "prompt_tokens": int(state.get("prompt_tokens", 0)) + add_p,
+        "completion_tokens": int(state.get("completion_tokens", 0)) + add_c,
+        "total_tokens": int(state.get("total_tokens", 0)) + add_t,
+        "llm_calls": int(state.get("llm_calls", 0)) + add_calls,
+    }
+    if wprof:
+        out["candidate_area"] = float(wprof["area"])
+        out["candidate_seq_area"] = float(wprof.get("seq_area", 0.0))
+        out["candidate_depth"] = int(wprof["depth"])
+        out["candidate_delay_ps"] = wprof.get("delay_ps")
+        out["candidate_crit_path"] = wprof.get("crit_path_summary", "")
+        out["candidate_summary"] = wprof.get("summary", "")
+        out["candidate_ltp_steps"] = wprof.get("ltp_steps", [])
+    if winner["fail_stage"] == "llm_error" and add_calls == 0:
+        out["stop_reason"] = f"llm_error: {winner['error'][:120]}"
+    return out
+
+
 def optimize_node(state: OptState) -> dict[str, Any]:
-    """Node 2: Build scenario-specific prompt (or 2-way portfolio), invoke LLM, extract Verilog."""
+    """Node 2: Build scenario-specific prompt (or 2-way portfolio / Best-of-N), invoke LLM, extract Verilog."""
     mode = state.get("action_mode", "init")
     r_idx = int(state.get("round_idx", 1))
     rep_idx = int(state.get("repair_idx", 0))
@@ -823,6 +1132,10 @@ def optimize_node(state: OptState) -> dict[str, Any]:
     else:
         prompt = prompts.build_init_prompt(state)
         patch_base = state.get("baseline_rtl", "")
+
+    n_samples = _effective_llm_samples(state)
+    if n_samples > 1 and mode in ("init", "refine") and not state.get("mock_mode"):
+        return _run_best_of_n_optimize(state, cfg, prompt, patch_base, n_samples)
 
     base_temp = float(state.get("temperature", 0.2))
     eff_temp = base_temp if mode in ("init", "repair") else min(0.65, base_temp + 0.3)
@@ -977,6 +1290,27 @@ def verify_node(state: OptState) -> dict[str, Any]:
                 "last_error": "",
             }
         st = state.get("fail_stage", "extract")
+        if st in ("prescreen", "duplicate"):
+            status_label = "DUP_SKIP" if st == "duplicate" else "PRESCREEN_SKIP"
+            history.append({
+                "round": r_idx,
+                "repair": rep_idx,
+                "mode": mode,
+                "area": state.get("candidate_area"),
+                "depth": state.get("candidate_depth"),
+                "delay_ps": state.get("candidate_delay_ps"),
+                "status": status_label,
+                "tokens": call_tok,
+                "note": state.get("last_error", status_label),
+            })
+            return {
+                "candidate_ok": False,
+                "preverified": False,
+                "should_repair": False,
+                "fail_stage": st,
+                "last_error": state.get("last_error", status_label),
+                "history": history,
+            }
         status_label = {
             "llm_error": "LLM_ERR",
             "extract": "EXTRACT_FAIL",
@@ -1388,13 +1722,17 @@ def evaluate_node(
                             near_best_delay_ps = None
                             near_best_crit_path = ""
                             near_best_ltp_steps = []
+                            if eval_mode == "full_sta" and best_delay_ps is not None and base_delay_ps is not None:
+                                timing_msg = f"delay={float(best_delay_ps):.2f}<={float(base_delay_ps):.2f}ps, ltp={best_depth}"
+                            else:
+                                timing_msg = f"ltp={best_depth}<={base_depth}"
                             note = (
                                 f"POST-ABC救活 {rescued['recipe']}! "
-                                f"area={best_area:.3f}, ltp={best_depth}<={base_depth} ({rescued['equiv_src']})"
+                                f"area={best_area:.3f}, {timing_msg} ({rescued['equiv_src']})"
                             )
                             _log(
                                 f"[{case_name}] Round {r_idx} RESCUED by {rescued['recipe']}: "
-                                f"area={best_area:.3f}, ltp={best_depth}<={base_depth}"
+                                f"area={best_area:.3f}, {timing_msg}"
                             )
                             db_p = state.get("experience_db", "")
                             if db_p and prompts.should_use_experience(state):

@@ -159,15 +159,21 @@ def score_design(
             f"abc -liberty {lib_p}; stat -liberty {lib_p}; ltp"
         )
     log_path = os.path.join(work_dir, f"score_{tag}.log")
-    proc = subprocess.run(
-        [yosys_bin, "-p", ys_cmd],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=tools.yosys_env(yosys_bin),
-    )
+    yosys_tmp = os.path.join(work_dir, f"_yosys_tmp_{tag}")
+    try:
+        proc = subprocess.run(
+            [yosys_bin, "-p", ys_cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=tools.yosys_env(yosys_bin, tmp_dir=yosys_tmp),
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        err(f"Yosys 综合超时 (>180s): tag={tag}")
+        sys.exit(1)
     with open(log_path, "w", encoding="utf-8") as fh:
         fh.write(proc.stdout)
     if proc.returncode != 0:
@@ -302,6 +308,7 @@ def main() -> None:
         equiv_enable = cfg["equiv_enable"]
         equiv_tb = cfg["equiv_tb"]
         tb_file = ""
+        model = ""
         eval_mode = "full_sta"
         constr_path = ""
     else:
@@ -339,6 +346,7 @@ def main() -> None:
         equiv_enable = (not args.no_equiv) and (os.environ.get("EQUIV_ENABLE", "1") != "0")
         equiv_tb = args.equiv_tb
         tb_file = args.tb_file
+        model = args.model
         eval_mode = args.eval_mode
         constr_path = args.constr
 
@@ -432,8 +440,8 @@ def main() -> None:
     ]
     if constr_path:
         llm_cmd.extend(["--constr", constr_path])
-    if getattr(args, "model", ""):
-        llm_cmd.extend(["--model", args.model])
+    if model:
+        llm_cmd.extend(["--model", model])
     llm_rc = subprocess.run(llm_cmd, env=child_env).returncode
     if llm_rc == llm_agent.NOT_IMPLEMENTED_EXIT:
         log(ui.get("demo.llm_not_implemented"))

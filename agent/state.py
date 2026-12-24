@@ -38,6 +38,8 @@ class OptState(TypedDict, total=False):
     formal_timeout: int
     local_mode: str             # "none" | "src" | "rtlil" | "abc" | "full"
     deep_local: bool            # opt-in slow ABC recipe (xsafe-deepsyn); default off
+    ares_skip_llm: bool         # ARES zero-token saturation gate: skip R1 LLM when local already strong/saturated
+    llm_samples: int            # Best-of-N LLM sampling count on init/refine (>=1, default 1)
     experience_db: str
     skill_mode: str             # "off" | "always" | "on_stall"
     seen_digests: list[str]

@@ -40,8 +40,12 @@ def posix_path(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def yosys_env(yosys_bin: str = "") -> dict:
-    """构造运行 yosys 时的环境变量（Windows OSS CAD Suite 需将 bin/lib 前置到 PATH）。"""
+def yosys_env(yosys_bin: str = "", tmp_dir: str = "") -> dict:
+    """构造运行 yosys 时的环境变量（Windows OSS CAD Suite 需将 bin/lib 前置到 PATH）。
+
+    当传入 `tmp_dir` 时，将 TEMP/TMP 隔离到该私有目录，防止并发 Yosys/ABC
+    共享系统临时目录引发 BLIF/脚本文件碰撞。
+    """
     env = os.environ.copy()
     if not yosys_bin:
         yosys_bin = get("YOSYS_BIN")
@@ -51,4 +55,9 @@ def yosys_env(yosys_bin: str = "") -> dict:
         extra = [p for p in (bin_dir, lib_dir) if os.path.isdir(p)]
         if extra:
             env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
+    if tmp_dir:
+        abs_tmp = os.path.abspath(tmp_dir)
+        os.makedirs(abs_tmp, exist_ok=True)
+        env["TEMP"] = abs_tmp
+        env["TMP"] = abs_tmp
     return env

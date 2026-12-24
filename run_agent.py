@@ -81,6 +81,12 @@ def main() -> None:
                     help="0-Token 本地跨层优化模式：none=关闭 / src=仅源码重写 / rtlil=仅RTLIL算术改写 / abc=仅四态隔离ABC / full=全栈")
     ap.add_argument("--deep-local", action="store_true",
                     help="显式启用可选慢速 ABC 配方 xsafe-deepsyn（默认关闭；仅影响 0-Token 本地引擎）")
+    ap.add_argument("--ares-skip-llm", action="store_true", default=True,
+                    help="兼容参数：ARES 0-Token 饱和门控默认开启（本地显著双优或极小组合饱和时跳过 R1 LLM）")
+    ap.add_argument("--no-ares-skip-llm", action="store_true",
+                    help="显式关闭 ARES 0-Token 饱和门控，强制全部算例进入 LLM 阶段（消融/深度探索用）")
+    ap.add_argument("--llm-samples", type=int, default=1,
+                    help="init/refine 轮 Best-of-N 采样次数（默认 1；配合 1s 预筛仅验证最优候选）")
     ap.add_argument("--experience-db", default=None,
                     help="跨电路经验库 JSON 路径（默认自动加载 experiments/v5_skills_clean.json；传空串可禁用）")
     ap.add_argument("--skill-mode", default="off", choices=["off", "always", "on_stall"],
@@ -184,6 +190,8 @@ def main() -> None:
             "formal_timeout": int(args.formal_timeout),
             "local_mode": args.local_mode,
             "deep_local": bool(args.deep_local),
+            "ares_skip_llm": bool(args.ares_skip_llm) and not bool(args.no_ares_skip_llm),
+            "llm_samples": max(1, int(args.llm_samples)),
             "experience_db": resolved_exp_db,
             "skill_mode": args.skill_mode,
             "record_csv": not args.no_csv,

@@ -1,0 +1,57 @@
+tier,group,sample,circuit_type,verdict,caught,false_pass,tb_source,evidence,elapsed_sec,desc
+T1_L2_auto_only,B_public,B_case1,comb,FAIL,1,0,auto,FAIL-SIM-AUTO,0.57,篡改 out[0] 移位输入 y[1]->y[2]
+T1_L2_auto_only,B_public,B_case2,comb,FAIL,1,0,auto,FAIL-SIM-AUTO,0.57,反转 RNE 舍入奇偶判断 abs_value_i[0]
+T1_L2_auto_only,B_public,B_case3,comb,FAIL,1,0,auto,FAIL-SIM-AUTO,0.55,异号比较 > 篡改为 >=
+T1_L2_auto_only,B_public,B_case4,comb,FAIL,1,0,auto,FAIL-SIM-AUTO,0.61,中间级 gt4 从 < 篡改为 <=
+T1_L2_auto_only,B_public,B_case5,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.53,删除 data_out 低有效异步复位 !rst_n 清零
+T1_L2_auto_only,B_public,B_case6,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.58,在 Rst==1 中错误清零未复位寄存器 FULL
+T1_L2_auto_only,B_public,B_case7,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.62,第 3 级进位 + c2 篡改为 + 1'b0
+T1_L2_auto_only,B_public,B_case8,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.58,去掉 remainer 符号取反恢复
+T1_L2_auto_only,B_real_llm,B_case3_v1_overflow,comb,FAIL,1,0,auto,FAIL-SIM-AUTO,0.63,真实 v1 LLM 溢出符号位 Bug
+T1_L2_auto_only,C_blind_seq,C_hidden_sim_01,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.66,累加首拍计数条件偏移
+T1_L2_auto_only,C_blind_seq,C_hidden_sim_02,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.61,删去有符号余数符号恢复
+T1_L2_auto_only,D_subtle_seq,D_bmc_rare_seq,seq,PASS,0,1,auto,SIM-AUTO,0.55,罕见三拍序列弱化为两拍
+T1_L2_auto_only,D_subtle_seq,D_bmc_reset_bound,seq,PASS,0,1,auto,SIM-AUTO,0.61,复位释放首拍后互补边界与罕见 tag 联合触发 Bug
+T1_L2_auto_only,H_four_state,H_opt_explicit_x,comb,FAIL,1,0,auto,FAIL-SIM-AUTO,0.57,opt 违规引入显式 1'bx 未知态
+T2_L1_no_bmc_plus_L2,B_public,B_case1,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,0.90,篡改 out[0] 移位输入 y[1]->y[2]
+T2_L1_no_bmc_plus_L2,B_public,B_case2,comb,FAIL,1,0,formal-sat,COUNTEREXAMPLE-SAT,0.48,反转 RNE 舍入奇偶判断 abs_value_i[0]
+T2_L1_no_bmc_plus_L2,B_public,B_case3,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,1.15,异号比较 > 篡改为 >=
+T2_L1_no_bmc_plus_L2,B_public,B_case4,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,3.24,中间级 gt4 从 < 篡改为 <=
+T2_L1_no_bmc_plus_L2,B_public,B_case5,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.67,删除 data_out 低有效异步复位 !rst_n 清零
+T2_L1_no_bmc_plus_L2,B_public,B_case6,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.83,在 Rst==1 中错误清零未复位寄存器 FULL
+T2_L1_no_bmc_plus_L2,B_public,B_case7,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,2.77,第 3 级进位 + c2 篡改为 + 1'b0
+T2_L1_no_bmc_plus_L2,B_public,B_case8,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.84,去掉 remainer 符号取反恢复
+T2_L1_no_bmc_plus_L2,B_real_llm,B_case3_v1_overflow,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,1.13,真实 v1 LLM 溢出符号位 Bug
+T2_L1_no_bmc_plus_L2,C_blind_seq,C_hidden_sim_01,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,1.00,累加首拍计数条件偏移
+T2_L1_no_bmc_plus_L2,C_blind_seq,C_hidden_sim_02,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.92,删去有符号余数符号恢复
+T2_L1_no_bmc_plus_L2,D_subtle_seq,D_bmc_rare_seq,seq,PASS,0,1,auto,SIM-AUTO,0.66,罕见三拍序列弱化为两拍
+T2_L1_no_bmc_plus_L2,D_subtle_seq,D_bmc_reset_bound,seq,PASS,0,1,auto,SIM-AUTO,0.68,复位释放首拍后互补边界与罕见 tag 联合触发 Bug
+T2_L1_no_bmc_plus_L2,H_four_state,H_opt_explicit_x,comb,FAIL,1,0,formal-sat,COUNTEREXAMPLE-SAT,0.45,opt 违规引入显式 1'bx 未知态
+T3_Full_L0_L1_BMC_L2,B_public,B_case1,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,0.94,篡改 out[0] 移位输入 y[1]->y[2]
+T3_Full_L0_L1_BMC_L2,B_public,B_case2,comb,FAIL,1,0,formal-sat,COUNTEREXAMPLE-SAT,0.51,反转 RNE 舍入奇偶判断 abs_value_i[0]
+T3_Full_L0_L1_BMC_L2,B_public,B_case3,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,1.13,异号比较 > 篡改为 >=
+T3_Full_L0_L1_BMC_L2,B_public,B_case4,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,3.17,中间级 gt4 从 < 篡改为 <=
+T3_Full_L0_L1_BMC_L2,B_public,B_case5,seq,FAIL,1,0,auto,BOUNDED-8+FAIL-SIM-AUTO,0.85,删除 data_out 低有效异步复位 !rst_n 清零
+T3_Full_L0_L1_BMC_L2,B_public,B_case6,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.85,在 Rst==1 中错误清零未复位寄存器 FULL
+T3_Full_L0_L1_BMC_L2,B_public,B_case7,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,2.85,第 3 级进位 + c2 篡改为 + 1'b0
+T3_Full_L0_L1_BMC_L2,B_public,B_case8,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.81,去掉 remainer 符号取反恢复
+T3_Full_L0_L1_BMC_L2,B_real_llm,B_case3_v1_overflow,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,1.13,真实 v1 LLM 溢出符号位 Bug
+T3_Full_L0_L1_BMC_L2,C_blind_seq,C_hidden_sim_01,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.91,累加首拍计数条件偏移
+T3_Full_L0_L1_BMC_L2,C_blind_seq,C_hidden_sim_02,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.83,删去有符号余数符号恢复
+T3_Full_L0_L1_BMC_L2,D_subtle_seq,D_bmc_rare_seq,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.49,罕见三拍序列弱化为两拍
+T3_Full_L0_L1_BMC_L2,D_subtle_seq,D_bmc_reset_bound,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.49,复位释放首拍后互补边界与罕见 tag 联合触发 Bug
+T3_Full_L0_L1_BMC_L2,H_four_state,H_opt_explicit_x,comb,FAIL,1,0,formal-sat,COUNTEREXAMPLE-SAT,0.45,opt 违规引入显式 1'bx 未知态
+T4_Full_plus_SMTBMC,B_public,B_case1,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,0.96,篡改 out[0] 移位输入 y[1]->y[2]
+T4_Full_plus_SMTBMC,B_public,B_case2,comb,FAIL,1,0,formal-sat,COUNTEREXAMPLE-SAT,0.50,反转 RNE 舍入奇偶判断 abs_value_i[0]
+T4_Full_plus_SMTBMC,B_public,B_case3,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,1.12,异号比较 > 篡改为 >=
+T4_Full_plus_SMTBMC,B_public,B_case4,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,2.82,中间级 gt4 从 < 篡改为 <=
+T4_Full_plus_SMTBMC,B_public,B_case5,seq,FAIL,1,0,auto,BOUNDED-8+FAIL-SIM-AUTO,0.77,删除 data_out 低有效异步复位 !rst_n 清零
+T4_Full_plus_SMTBMC,B_public,B_case6,seq,FAIL,1,0,auto,FAIL-SIM-AUTO,0.82,在 Rst==1 中错误清零未复位寄存器 FULL
+T4_Full_plus_SMTBMC,B_public,B_case7,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,2.24,第 3 级进位 + c2 篡改为 + 1'b0
+T4_Full_plus_SMTBMC,B_public,B_case8,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.46,去掉 remainer 符号取反恢复
+T4_Full_plus_SMTBMC,B_real_llm,B_case3_v1_overflow,comb,FAIL,1,0,formal-abc-sat,COUNTEREXAMPLE-SAT,0.70,真实 v1 LLM 溢出符号位 Bug
+T4_Full_plus_SMTBMC,C_blind_seq,C_hidden_sim_01,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.52,累加首拍计数条件偏移
+T4_Full_plus_SMTBMC,C_blind_seq,C_hidden_sim_02,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.48,删去有符号余数符号恢复
+T4_Full_plus_SMTBMC,D_subtle_seq,D_bmc_rare_seq,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.30,罕见三拍序列弱化为两拍
+T4_Full_plus_SMTBMC,D_subtle_seq,D_bmc_reset_bound,seq,FAIL,1,0,formal-bmc-6,COUNTEREXAMPLE-BMC,0.29,复位释放首拍后互补边界与罕见 tag 联合触发 Bug
+T4_Full_plus_SMTBMC,H_four_state,H_opt_explicit_x,comb,FAIL,1,0,formal-sat,COUNTEREXAMPLE-SAT,0.29,opt 违规引入显式 1'bx 未知态

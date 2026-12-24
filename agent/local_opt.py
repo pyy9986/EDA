@@ -15,6 +15,8 @@ candidates (`near_best`) via zero-token ABC level/balance recipes.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import copy
 from itertools import count
 import json
 import os
@@ -54,6 +56,8 @@ def _run_yosys(script: str, work_dir: str, name: str = "step", timeout: int = 45
     ys_file = os.path.join(work_dir, f"{name}.ys")
     with open(ys_file, "w", encoding="utf-8") as fh:
         fh.write(script + "\n")
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "step"))
+    yosys_tmp = os.path.join(work_dir, f"_ys_tmp_{safe_name}")
     try:
         p = subprocess.run(
             [yosys_bin, "-q", "-s", ys_file],
@@ -62,7 +66,7 @@ def _run_yosys(script: str, work_dir: str, name: str = "step", timeout: int = 45
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=tools.yosys_env(yosys_bin),
+            env=tools.yosys_env(yosys_bin, tmp_dir=yosys_tmp),
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -275,10 +279,7 @@ def conditional_negate_chain(source: str, top: str) -> str:
             if re.fullmatch(IDENT, nm):
                 known_widths[nm] = w_val
 
-    pattern = re.compile(
-        rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*~?\s*\(?\s*({IDENT})\s*\)?\s*\+\s*(?:\d+'[bdh]0*1|'d1|'b1|1)\s*:\s*\3\s*;"
-    )
-    # Tighter exact pattern requiring explicit `~word`
+    # Exact pattern requiring explicit `~word`
     pattern = re.compile(
         rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*~\s*({IDENT})\s*\+\s*(?:\d+'[bdh]0*1|'d1|'b1|1)\s*:\s*\3\s*;"
     )
@@ -1129,16 +1130,22 @@ def apply_carry_in_add_fusion(doc: dict[str, Any], top: str) -> bool:
     return changed
 
 
+def _local_ablation_flags() -> set[str]:
+    """Optional comma-separated ablation switches via OPTI_LOCAL_ABLATION."""
+    raw = os.environ.get("OPTI_LOCAL_ABLATION", "")
+    return {tok.strip().lower() for tok in raw.split(",") if tok.strip()}
+
+
 def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
     """Move operand additions ahead of pure pipeline registers (pre-add retiming).
 
-    For a pipelined stage `{c, s} <= (A + B) + cin` where A and B each come
-    from an equal-depth chain of plain delay registers, compute `P = A + B` at
-    the *source* side of the chain and pipeline the (W+1)-bit P instead of the
-    two W-bit operands.  The late stage then only computes `P + cin`
-    (an incrementer-like add), preserving cycle-exact behaviour while cutting
-    register storage from 2*W to W+1 bits per stage.  Only zero-reset $dff /
-    $adff chains with exclusive fanout are transformed.
+    For a pipelined stage `{c, s} <= (A + B) + cin` (or `cin + (A + B)`) where
+    A and B each come from an equal-depth chain of plain/reset/enabled delay
+    registers, compute `P = A + B` at the *source* side of the chain and
+    pipeline the (W+1)-bit P instead of the two W-bit operands.  Supports
+    zero-reset `$dff`, `$adff`, `$sdff`, `$dffe`, `$adffe`, `$sdffe`, and
+    `$sdffce` chains with identical clock/enable/reset controls and exclusive
+    fanout.
     """
     mod = doc["modules"][top]
     cells = mod["cells"]
@@ -1169,7 +1176,14 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
                 if isinstance(bit, int):
                     uses[bit] = uses.get(bit, 0) + 1
 
-    reg_types = ("$dff", "$adff")
+    reg_types = ("$dff", "$adff", "$sdff", "$dffe", "$adffe", "$sdffe", "$sdffce")
+
+    def _is_zero_reset_val(val: Any) -> bool:
+        if val is None:
+            return True
+        if isinstance(val, str):
+            return all(ch == "0" for ch in val)
+        return int(val) == 0
 
     def _chain_from(qbits: list[Any]):
         """Return (register_cells_operand_to_source, base_bits) or None."""
@@ -1210,25 +1224,34 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
     for an, ac in list(cells.items()):
         if ac["type"] != "$add" or not _is_unsigned(ac):
             continue
-        a, b, y = ac["connections"]["A"], ac["connections"]["B"], ac["connections"]["Y"]
-        if len(b) != 1 or any(not isinstance(bb, int) for bb in a + b + y):
+        y = ac["connections"]["Y"]
+        if any(not isinstance(bb, int) for bb in y):
             continue
-        if len(a) != len(y) or len(a) < 6:
-            continue
-        inner_name = driver.get(a[0])
-        if inner_name is None or inner_name == an or inner_name not in cells:
-            continue
-        ic = cells[inner_name]
-        if ic["type"] != "$add" or not _is_unsigned(ic):
-            continue
-        if list(ic["connections"]["Y"]) != list(a):
-            continue
-        if any(uses.get(bb, 0) != 1 for bb in a):
-            continue
-        ia, ib = ic["connections"]["A"], ic["connections"]["B"]
-        if len(ia) != len(ib) or len(ia) != len(a) - 1:
-            continue
-        candidates.append((an, ac, inner_name, ic, ia, ib))
+        matched_side = None
+        for inner_port, cin_port in (("A", "B"), ("B", "A")):
+            inner_bits = ac["connections"][inner_port]
+            cin_bits = ac["connections"][cin_port]
+            if len(cin_bits) != 1 or any(not isinstance(bb, int) for bb in inner_bits + cin_bits):
+                continue
+            if len(inner_bits) != len(y) or len(inner_bits) < 6:
+                continue
+            inner_name = driver.get(inner_bits[0])
+            if inner_name is None or inner_name == an or inner_name not in cells:
+                continue
+            ic = cells[inner_name]
+            if ic["type"] != "$add" or not _is_unsigned(ic):
+                continue
+            if list(ic["connections"]["Y"]) != list(inner_bits):
+                continue
+            if any(uses.get(bb, 0) != 1 for bb in inner_bits):
+                continue
+            ia, ib = ic["connections"]["A"], ic["connections"]["B"]
+            if len(ia) != len(ib) or len(ia) != len(inner_bits) - 1:
+                continue
+            matched_side = (inner_port, inner_name, ic, ia, ib)
+            break
+        if matched_side is not None:
+            candidates.append((an, ac, *matched_side))
 
     if not candidates:
         return False
@@ -1245,7 +1268,14 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
     changed = False
     used_inner: set[str] = set()
     used_regs: set[str] = set()
-    for an, ac, inner_name, ic, ia, ib in candidates:
+    ctrl_params = (
+        "CLK_POLARITY", "EN_POLARITY",
+        "ARST_POLARITY", "ARST_VALUE",
+        "SRST_POLARITY", "SRST_VALUE",
+    )
+    ctrl_ports = ("CLK", "EN", "ARST", "SRST")
+
+    for an, ac, inner_port, inner_name, ic, ia, ib in candidates:
         if an not in cells or inner_name not in cells or inner_name in used_inner:
             continue
         ca = _chain_from(ia)
@@ -1259,19 +1289,20 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
         if any(r in used_regs for r in chain_a + chain_b):
             continue
         ref = cells[chain_a[0]]
+        ref_type = ref["type"]
         ok = True
         for rn in chain_a + chain_b:
             rc = cells[rn]
-            if rc["type"] != ref["type"]:
+            if rc["type"] != ref_type:
                 ok = False
                 break
-            for p in ("CLK_POLARITY", "ARST_POLARITY", "ARST_VALUE"):
+            for p in ctrl_params:
                 if rc.get("parameters", {}).get(p) != ref.get("parameters", {}).get(p):
                     ok = False
                     break
             if not ok:
                 break
-            for p in ("CLK", "ARST"):
+            for p in ctrl_ports:
                 if rc["connections"].get(p) != ref["connections"].get(p):
                     ok = False
                     break
@@ -1279,13 +1310,11 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
                 break
         if not ok:
             continue
-        if ref["type"] == "$adff":
-            rv = ref.get("parameters", {}).get("ARST_VALUE", "0")
-            if isinstance(rv, str):
-                if any(ch != "0" for ch in rv):
-                    continue
-            elif int(rv) != 0:
-                continue
+        if "ARST_VALUE" in ref.get("parameters", {}) and not _is_zero_reset_val(ref["parameters"]["ARST_VALUE"]):
+            continue
+        if "SRST_VALUE" in ref.get("parameters", {}) and not _is_zero_reset_val(ref["parameters"]["SRST_VALUE"]):
+            continue
+
         w = len(ia)
         d = len(chain_a)
 
@@ -1308,13 +1337,16 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
             rn = _fresh("prereg")
             params = dict(rc.get("parameters", {}))
             params["WIDTH"] = w + 1
-            if rc["type"] == "$adff":
+            if "ARST_VALUE" in params:
                 params["ARST_VALUE"] = "0" * (w + 1)
+            if "SRST_VALUE" in params:
+                params["SRST_VALUE"] = "0" * (w + 1)
             conns = {"CLK": list(rc["connections"]["CLK"]), "D": list(prev_q), "Q": q}
             dirs = {"CLK": "input", "D": "input", "Q": "output"}
-            if rc["type"] == "$adff":
-                conns["ARST"] = list(rc["connections"]["ARST"])
-                dirs["ARST"] = "input"
+            for cp in ("EN", "ARST", "SRST"):
+                if cp in rc["connections"]:
+                    conns[cp] = list(rc["connections"][cp])
+                    dirs[cp] = "input"
             cells[rn] = {
                 "hide_name": 1,
                 "type": rc["type"],
@@ -1328,8 +1360,8 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
             prev_q = q
 
         # Late stage now only adds the 1-bit carry to the wide pre-sum.
-        ac["connections"]["A"] = list(prev_q)
-        ac["parameters"]["A_WIDTH"] = w + 1
+        ac["connections"][inner_port] = list(prev_q)
+        ac["parameters"][f"{inner_port}_WIDTH"] = w + 1
 
         del cells[inner_name]
         used_inner.add(inner_name)
@@ -1809,7 +1841,26 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         "xsafe-depth-bal-rw",
         'techmap\nopt -fast\nabc -g aig -script "+strash; balance; rewrite -l; refactor -l; balance; rewrite -z -l; balance; refactor -z -l; balance"\nopt_clean',
     ),
+    # Technology/fanout-aware full_sta recipes (CMOS4 choice+amap, generic gate mfs2, ABC9 synch2)
+    (
+        "xsafe-cmos-dch",
+        'techmap\nopt -fast\nabc -g cmos4 -script "+strash; dc2; dch; amap"\nopt_clean',
+    ),
+    (
+        "xsafe-gates-mfs",
+        'techmap\nopt -fast\nabc -g gates -script "+strash; dch; map; mfs2; cleanup"\nopt_clean',
+    ),
+    (
+        "xsafe-synch2",
+        'techmap\nopt -fast\nabc -g aig -script "+strash; &get -n; &synch2; &put; balance"\nopt_clean',
+    ),
 ]
+
+XSAFE_STA_AWARE_RECIPES: tuple[str, ...] = (
+    "xsafe-cmos-dch",
+    "xsafe-gates-mfs",
+    "xsafe-synch2",
+)
 
 # Expensive optional recipes (kept out of the default list: zero wins and very
 # slow on the recorded suites).  Only an explicit `deep_local` request enables them.
@@ -1828,7 +1879,10 @@ XSAFE_NEAR_SEED_RECIPES: tuple[str, ...] = (
 
 
 def _active_abc_recipes(deep_local: bool = False) -> list[tuple[str, str]]:
+    ablation = _local_ablation_flags()
     recipes = list(XSAFE_ABC_RECIPES)
+    if "no_sta_recipes" in ablation:
+        recipes = [r for r in recipes if r[0] not in XSAFE_STA_AWARE_RECIPES]
     if deep_local:
         recipes.extend(XSAFE_OPTIONAL_ABC_RECIPES.items())
     return recipes
@@ -1912,13 +1966,34 @@ def _count_cmp_sub_pairs(source: str, top: str, work_dir: str) -> int:
     return len(matched)
 
 
-def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str, work_dir: str) -> str | None:
-    elab_opts = (
-        "opt -full"
-        if mode == "addsub-mux-share" and not _has_explicit_xz(source)
-        else None
-    )
-    doc = _elaborate_json(source, top, work_dir, opts=elab_opts)
+def _local_workers() -> int:
+    """Thread concurrency for independent local prescreening (set OPTI_LOCAL_WORKERS=1 for serial)."""
+    raw = os.environ.get("OPTI_LOCAL_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, min(8, int(raw)))
+        except ValueError:
+            pass
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+def _generate_arith_candidate(
+    source: str,
+    orig_source: str,
+    top: str,
+    mode: str,
+    work_dir: str,
+    pre_elab_doc: dict[str, Any] | None = None,
+) -> str | None:
+    if pre_elab_doc is not None:
+        doc = copy.deepcopy(pre_elab_doc)
+    else:
+        elab_opts = (
+            "opt -full"
+            if mode == "addsub-mux-share" and not _has_explicit_xz(source)
+            else None
+        )
+        doc = _elaborate_json(source, top, work_dir, opts=elab_opts)
     if not doc or top not in doc.get("modules", {}):
         return None
     if mode == "addsub-mux-share":
@@ -1971,6 +2046,17 @@ def _generate_arith_candidate(source: str, orig_source: str, top: str, mode: str
         changed = apply_brent_kung_arithmetic(doc, top, variant="all", min_width=12)
     elif mode == "preadd-retime":
         changed = apply_pipeline_preadd_retiming(doc, top)
+        if not changed and pre_elab_doc is None:
+            # Fold sync-reset / clock-enable muxes into $sdff/$dffe/$adffe/$sdffe
+            # so pre-add retiming generalizes beyond plain async-reset pipelines.
+            dff_doc = _elaborate_json(
+                source, top, os.path.join(work_dir, "_dff_elab"),
+                opts="opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean",
+            )
+            if dff_doc and top in dff_doc.get("modules", {}):
+                if apply_pipeline_preadd_retiming(dff_doc, top):
+                    doc = dff_doc
+                    changed = True
     else:
         return None
     if not changed:
@@ -2041,28 +2127,24 @@ def _generate_lifted_xsafe_abc_candidate(
     return _restore_explicit_xz_netlist(cand_full, top, xbits, port_name)
 
 
-def _generate_xsafe_abc_candidate(
+def _run_plain_xsafe_abc_candidate(
     source: str,
     orig_source: str,
     top: str,
     recipe_name: str,
     recipe_cmd: str,
     work_dir: str,
+    pre_elab_doc: dict[str, Any] | None = None,
 ) -> str | None:
     explicit_xz = _has_explicit_xz(source)
-    orig_explicit_xz = _has_explicit_xz(orig_source) if orig_source else explicit_xz
-    if explicit_xz and orig_explicit_xz:
-        # Preferred fine-grained route for genuinely 4-state RTL: lift explicit
-        # X literals from the user source, drop only compiler-inserted proc_mux
-        # placeholders, then partition on the reachable cone of the lifted bits.
-        # Do NOT lift compiler-generated placeholder x's emitted by write_verilog
-        # for pure 2-state RTLIL seeds (orig_explicit_xz is False).
-        lifted_cand = _generate_lifted_xsafe_abc_candidate(
-            source, orig_source, top, recipe_name, recipe_cmd, work_dir
-        )
-        if lifted_cand:
-            return lifted_cand
-    doc = _elaborate_json(source, top, work_dir)
+    if pre_elab_doc is not None:
+        doc = copy.deepcopy(pre_elab_doc)
+        os.makedirs(work_dir, exist_ok=True)
+        in_v = os.path.join(work_dir, "input.v")
+        with open(in_v, "w", encoding="utf-8") as fh:
+            fh.write(source)
+    else:
+        doc = _elaborate_json(source, top, work_dir)
     if not doc or top not in doc.get("modules", {}):
         return None
     mod = doc["modules"][top]
@@ -2111,6 +2193,307 @@ def _generate_xsafe_abc_candidate(
     return emit_single_module_verilog(orig_source, top, netlist)
 
 
+def _word_arith_count(mod: dict[str, Any]) -> int:
+    return sum(
+        1 for c in (mod.get("cells") or {}).values()
+        if str(c.get("type", "")) in ("$add", "$sub", "$mul", "$div", "$mod")
+    )
+
+
+def _prepare_xsafe_seed(
+    source: str,
+    orig_source: str,
+    top: str,
+    prep_dir: str,
+    pre_elab_doc: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Run one-time elaboration & 2-state partitioning shared across all Phase-4 recipes."""
+    os.makedirs(prep_dir, exist_ok=True)
+    explicit_xz = _has_explicit_xz(source)
+    orig_explicit_xz = _has_explicit_xz(orig_source) if orig_source else explicit_xz
+    if explicit_xz and orig_explicit_xz and "no_xlift" not in _local_ablation_flags():
+        lifted = _lift_explicit_xz_source(source, top)
+        if lifted:
+            lifted_source, xbits, port_name = lifted
+            elab_dir = os.path.join(prep_dir, "lifted_elab")
+            ldoc = _elaborate_json(
+                lifted_source, top, elab_dir,
+                opts="opt_expr -mux_undef\nopt_merge\nopt_clean",
+            )
+            if ldoc and top in ldoc.get("modules", {}):
+                lmod = ldoc["modules"][top]
+                cell_count = len(lmod.get("cells") or {})
+                arith_count = _word_arith_count(lmod)
+                pport = lmod.get("ports", {}).get(port_name)
+                submod = f"{top}__core2s"
+                if pport and partition_2state_subcircuit(
+                    ldoc, top, submod, initial_tainted=set(pport.get("bits", []))
+                ):
+                    part_json = os.path.join(prep_dir, "lift_part.json")
+                    with open(part_json, "w", encoding="utf-8") as fh:
+                        json.dump(ldoc, fh)
+                    return {
+                        "mode": "lifted",
+                        "part_json": part_json,
+                        "submod": submod,
+                        "top": top,
+                        "orig_source": orig_source,
+                        "source": source,
+                        "xbits": xbits,
+                        "port_name": port_name,
+                        "cell_count": cell_count,
+                        "arith_count": arith_count,
+                    }
+
+    in_v = os.path.join(prep_dir, "input.v")
+    if pre_elab_doc is not None:
+        doc = copy.deepcopy(pre_elab_doc)
+        with open(in_v, "w", encoding="utf-8") as fh:
+            fh.write(source)
+    else:
+        doc = _elaborate_json(source, top, prep_dir)
+    if not doc or top not in doc.get("modules", {}):
+        return None
+    mod = doc["modules"][top]
+    cell_count = len(mod.get("cells") or {})
+    arith_count = _word_arith_count(mod)
+    tainted = _tainted_bits(mod)
+    if not explicit_xz and not tainted:
+        has_seq_cells = any(
+            SEQ_CELL_RE.fullmatch(str(c.get("type", "")))
+            for c in mod.get("cells", {}).values()
+        )
+        return {
+            "mode": "direct",
+            "in_v": in_v,
+            "has_seq_cells": has_seq_cells,
+            "top": top,
+            "orig_source": orig_source,
+            "source": source,
+            "cell_count": cell_count,
+            "arith_count": arith_count,
+        }
+    submod = f"{top}__core2s"
+    if not partition_2state_subcircuit(doc, top, submod):
+        return None
+    part_json = os.path.join(prep_dir, "part.json")
+    with open(part_json, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    return {
+        "mode": "partitioned",
+        "part_json": part_json,
+        "submod": submod,
+        "top": top,
+        "orig_source": orig_source,
+        "source": source,
+        "cell_count": cell_count,
+        "arith_count": arith_count,
+    }
+
+
+def _run_xsafe_abc_from_prepared(
+    prepared: dict[str, Any],
+    recipe_name: str,
+    recipe_cmd: str,
+    work_dir: str,
+) -> str | None:
+    """Execute one ABC recipe against a pre-elaborated/pre-partitioned seed."""
+    # Yosys `share -aggressive` solves pairwise SAT exclusivity over cells;
+    # on large flattened bit-level netlists (>400 cells with <=1 word-level
+    # arithmetic op) there are no word-level ops to share and it stalls until
+    # timeout.  Effective word-level sharing finishes in <1s, so cap at 10s.
+    if recipe_name == "xsafe-share":
+        if int(prepared.get("cell_count", 0)) > 400 and int(prepared.get("arith_count", 0)) <= 1:
+            return None
+        recipe_timeout = 10
+    else:
+        recipe_timeout = 45
+
+    os.makedirs(work_dir, exist_ok=True)
+    top = prepared["top"]
+    orig_source = prepared["orig_source"]
+    mapped_v = os.path.join(work_dir, "mapped.v")
+    map_ys = mapped_v.replace("\\", "/")
+    pmode = prepared["mode"]
+
+    if pmode == "lifted":
+        part_ys = prepared["part_json"].replace("\\", "/")
+        submod = prepared["submod"]
+        script = (
+            f"read_json {part_ys}\ncd {submod}\n{recipe_cmd}\ncd ..\n"
+            f"hierarchy -top {top}\nflatten\n{_KEEP_UNDEFINED}\n"
+            f"write_verilog -noattr {map_ys}"
+        )
+        ok, _ = _run_yosys(script, work_dir, name=f"abc_{recipe_name}", timeout=recipe_timeout)
+        if ok and os.path.isfile(mapped_v):
+            netlist = open(mapped_v, encoding="utf-8", errors="replace").read()
+            cand_full = emit_single_module_verilog(orig_source, top, netlist)
+            restored = _restore_explicit_xz_netlist(
+                cand_full, top, prepared["xbits"], prepared["port_name"]
+            )
+            if restored:
+                return restored
+        # Fall back to the conservative legacy path if lifted restoration fails.
+        fb_dir = os.path.join(work_dir, "fallback_plain")
+        return _run_plain_xsafe_abc_candidate(
+            prepared["source"], orig_source, top, recipe_name, recipe_cmd, fb_dir
+        )
+
+    if pmode == "direct":
+        in_ys = prepared["in_v"].replace("\\", "/")
+        prepass = (
+            "opt_expr\nopt_clean"
+            if recipe_name == "xsafe-simple-bal" and prepared["has_seq_cells"]
+            else "opt_expr\nopt_merge\nopt_clean"
+        )
+        script = (
+            f"read_verilog -sv {in_ys}\nhierarchy -check -top {top}\nproc\nflatten\n"
+            f"{prepass}\n{recipe_cmd}\nwrite_verilog -noattr {map_ys}"
+        )
+    else:
+        part_ys = prepared["part_json"].replace("\\", "/")
+        submod = prepared["submod"]
+        script = (
+            f"read_json {part_ys}\ncd {submod}\n{recipe_cmd}\ncd ..\n"
+            f"hierarchy -top {top}\nflatten\n{_KEEP_UNDEFINED}\n"
+            f"write_verilog -noattr {map_ys}"
+        )
+
+    ok, _ = _run_yosys(script, work_dir, name=f"abc_{recipe_name}", timeout=recipe_timeout)
+    if not ok or not os.path.isfile(mapped_v):
+        return None
+    netlist = open(mapped_v, encoding="utf-8", errors="replace").read()
+    return emit_single_module_verilog(orig_source, top, netlist)
+
+
+def _generate_xsafe_abc_candidate(
+    source: str,
+    orig_source: str,
+    top: str,
+    recipe_name: str,
+    recipe_cmd: str,
+    work_dir: str,
+) -> str | None:
+    prep_dir = os.path.join(work_dir, "_prep")
+    prepared = _prepare_xsafe_seed(source, orig_source, top, prep_dir)
+    if not prepared:
+        return None
+    return _run_xsafe_abc_from_prepared(prepared, recipe_name, recipe_cmd, work_dir)
+
+
+def _record_non_winning_sinks(
+    cand_rtl: str,
+    label: str,
+    prof: dict[str, Any],
+    base_area: float | None,
+    base_depth: int,
+    eval_mode: str,
+    base_delay_ps: float | None,
+    near_sink: list[dict[str, Any]] | None,
+    timing_sink: list[dict[str, Any]] | None,
+) -> None:
+    if (
+        near_sink is not None
+        and base_area is not None
+        and _is_local_near_seed(
+            float(prof["area"]), int(prof["depth"]), base_area, base_depth,
+            eval_mode=eval_mode, delay_ps=prof.get("delay_ps"), base_delay_ps=base_delay_ps,
+        )
+    ):
+        nkey = _local_seed_key(cand_rtl)
+        if not any(_local_seed_key(s["rtl"]) == nkey for s in near_sink):
+            near_sink.append({
+                "rtl": cand_rtl,
+                "area": float(prof["area"]),
+                "depth": int(prof["depth"]),
+                "delay_ps": prof.get("delay_ps"),
+                "label": label,
+            })
+            near_sink.sort(key=lambda s: (s["area"], s["label"]))
+            del near_sink[2:]
+    if (
+        timing_sink is not None
+        and eval_mode == "full_sta"
+        and base_area is not None
+        and base_delay_ps is not None
+        and prof.get("delay_ps") is not None
+        and float(prof["delay_ps"]) < float(base_delay_ps) - 1e-6
+        and float(prof["area"]) <= float(base_area) * 1.02
+    ):
+        tkey = _local_seed_key(cand_rtl)
+        if not any(_local_seed_key(s["rtl"]) == tkey for s in timing_sink):
+            timing_sink.append({
+                "rtl": cand_rtl,
+                "area": float(prof["area"]),
+                "depth": int(prof["depth"]),
+                "delay_ps": prof.get("delay_ps"),
+                "label": label,
+            })
+            timing_sink.sort(key=lambda s: (s["area"], s["label"]))
+            del timing_sink[2:]
+
+
+def _prescreen_candidate(
+    cand_rtl: str,
+    label: str,
+    top: str,
+    work_dir: str,
+    eda_timeout: int,
+    eval_mode: str,
+    constr_path: str,
+) -> dict[str, Any]:
+    """Thread-safe syntax probe + Yosys PPA profiling for one candidate."""
+    cand_dir = os.path.join(work_dir, f"local_{label}")
+    os.makedirs(cand_dir, exist_ok=True)
+    cand_path = os.path.join(cand_dir, "cand.v")
+    with open(cand_path, "w", encoding="utf-8") as fh:
+        fh.write(cand_rtl.rstrip() + "\n")
+
+    syn_ok, syn_err = eda.quick_syntax_check(cand_path)
+    if not syn_ok:
+        return {
+            "ok": False, "stage": "syntax", "cand_rtl": cand_rtl,
+            "cand_path": cand_path, "cand_dir": cand_dir, "prof": None,
+            "error": syn_err,
+        }
+
+    prof = eda.synthesize_and_profile(
+        cand_path, top, cand_dir, tag=label, timeout=eda_timeout,
+        eval_mode=eval_mode, constr_path=constr_path,
+    )
+    if not prof["ok"]:
+        return {
+            "ok": False, "stage": "synth", "cand_rtl": cand_rtl,
+            "cand_path": cand_path, "cand_dir": cand_dir, "prof": None,
+            "error": prof["error"],
+        }
+    return {
+        "ok": True, "stage": "ok", "cand_rtl": cand_rtl,
+        "cand_path": cand_path, "cand_dir": cand_dir, "prof": prof,
+        "error": "",
+    }
+
+
+def _contender_rank_key(
+    prof: dict[str, Any],
+    base_area: float,
+    base_depth: int,
+    eval_mode: str,
+    base_delay_ps: float | None,
+    orig_idx: int,
+) -> tuple[float, float, float, int]:
+    """Deterministic ranking favoring higher 0.5*area + 0.3*timing weighted gain."""
+    area = float(prof["area"])
+    area_gain = (base_area - area) / base_area if base_area > 0 else 0.0
+    if eval_mode == "full_sta" and base_delay_ps is not None and prof.get("delay_ps") is not None:
+        d_ps = float(prof["delay_ps"])
+        timing_gain = (float(base_delay_ps) - d_ps) / max(1.0, float(base_delay_ps))
+        return (-(0.5 * area_gain + 0.3 * timing_gain), area, d_ps, orig_idx)
+    depth = float(prof["depth"])
+    depth_gain = (float(base_depth) - depth) / max(1.0, float(base_depth))
+    return (-(0.5 * area_gain + 0.3 * depth_gain), area, depth, orig_idx)
+
+
 def _eval_and_accept(
     cand_rtl: str,
     label: str,
@@ -2133,32 +2516,21 @@ def _eval_and_accept(
     eval_mode: str = "demo",
     constr_path: str = "",
     base_delay_ps: float | None = None,
+    prescreened: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Run PPA prescreen first; only invoke equivalence check if PPA beats current best."""
-    cand_dir = os.path.join(work_dir, f"local_{label}")
-    os.makedirs(cand_dir, exist_ok=True)
-    cand_path = os.path.join(cand_dir, "cand.v")
-    with open(cand_path, "w", encoding="utf-8") as fh:
-        fh.write(cand_rtl.rstrip() + "\n")
-
-    # 50ms syntax probe
-    syn_ok, syn_err = eda.quick_syntax_check(cand_path)
-    if not syn_ok:
-        return False, {
-            "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None, "delay_ps": None,
-            "status": "SYNTH_FAIL", "tokens": 0, "note": f"{label}: {eda.summarize_error_note('synthesis', syn_err)}",
-        }
-
-    # Yosys PPA prescreen
-    prof = eda.synthesize_and_profile(
-        cand_path, top, cand_dir, tag=label, timeout=eda_timeout,
-        eval_mode=eval_mode, constr_path=constr_path,
+    ps = prescreened or _prescreen_candidate(
+        cand_rtl, label, top, work_dir, eda_timeout, eval_mode, constr_path
     )
-    if not prof["ok"]:
+    if not ps["ok"]:
         return False, {
             "round": 0, "repair": 0, "mode": mode_tag, "area": None, "depth": None, "delay_ps": None,
-            "status": "SYNTH_FAIL", "tokens": 0, "note": f"{label}: {eda.summarize_error_note('synthesis', prof['error'])}",
+            "status": "SYNTH_FAIL", "tokens": 0,
+            "note": f"{label}: {eda.summarize_error_note('synthesis', ps['error'])}",
         }
+    cand_path = ps["cand_path"]
+    cand_dir = ps["cand_dir"]
+    prof = ps["prof"]
 
     better, reason = eda.is_better_candidate(
         cand_area=prof["area"],
@@ -2178,51 +2550,10 @@ def _eval_and_accept(
         better = False
         reason = f"area_not_below_baseline ({prof['area']:.3f} >= {base_area:.3f})"
     if not better:
-        if (
-            near_sink is not None
-            and base_area is not None
-            and _is_local_near_seed(
-                float(prof["area"]), int(prof["depth"]), base_area, base_depth,
-                eval_mode=eval_mode, delay_ps=prof.get("delay_ps"), base_delay_ps=base_delay_ps,
-            )
-        ):
-            # Keep a small portfolio of the smallest-area timing-violating
-            # seeds (a pure area-greedy single slot hides structurally
-            # different candidates that ABC can rescue better).
-            nkey = _local_seed_key(cand_rtl)
-            if not any(_local_seed_key(s["rtl"]) == nkey for s in near_sink):
-                near_sink.append({
-                    "rtl": cand_rtl,
-                    "area": float(prof["area"]),
-                    "depth": int(prof["depth"]),
-                    "delay_ps": prof.get("delay_ps"),
-                    "label": label,
-                })
-                near_sink.sort(key=lambda s: (s["area"], s["label"]))
-                del near_sink[2:]
-        if (
-            timing_sink is not None
-            and eval_mode == "full_sta"
-            and base_area is not None
-            and base_delay_ps is not None
-            and prof.get("delay_ps") is not None
-            and float(prof["delay_ps"]) < float(base_delay_ps) - 1e-6
-            and float(prof["area"]) <= float(base_area) * 1.01
-        ):
-            # Delay-improved but slightly larger than baseline: ABC recipes
-            # seeded from this structure often recover the area back below
-            # baseline while keeping the timing win.
-            tkey = _local_seed_key(cand_rtl)
-            if not any(_local_seed_key(s["rtl"]) == tkey for s in timing_sink):
-                timing_sink.append({
-                    "rtl": cand_rtl,
-                    "area": float(prof["area"]),
-                    "depth": int(prof["depth"]),
-                    "delay_ps": prof.get("delay_ps"),
-                    "label": label,
-                })
-                timing_sink.sort(key=lambda s: (s["area"], s["label"]))
-                del timing_sink[2:]
+        _record_non_winning_sinks(
+            cand_rtl, label, prof, base_area, base_depth, eval_mode, base_delay_ps,
+            near_sink, timing_sink,
+        )
         return False, {
             "round": 0, "repair": 0, "mode": mode_tag, "area": prof["area"], "depth": prof["depth"],
             "delay_ps": prof.get("delay_ps"),
@@ -2346,7 +2677,9 @@ def run_local_cross_layer(
                 )
                 break
 
-    if local_mode in ("src", "full"):
+    ablation = _local_ablation_flags()
+
+    if local_mode in ("src", "full") and "no_src" not in ablation:
         # Phase 1: Composable generic source-level rewrites
         for label, rule_fn in SOURCE_RULES:
             base_clean = _strip_comments(best["rtl"])
@@ -2370,25 +2703,145 @@ def run_local_cross_layer(
             else:
                 _log_retained_near_seed(entry, label)
 
+    elab_cache: dict[tuple[str, str | None], dict[str, Any] | None] = {}
+    workers = _local_workers()
+
+    def _get_cached_elab(source: str, opts: str | None = None) -> dict[str, Any] | None:
+        ckey = (_local_seed_key(source), opts)
+        if ckey not in elab_cache:
+            with tempfile.TemporaryDirectory(prefix="rtlil_elab_cache_") as td:
+                elab_cache[ckey] = _elaborate_json(source, top, td, opts=opts)
+        return elab_cache[ckey]
+
+    def _commit_prescreened_batch(
+        items: list[tuple[int, str, str, dict[str, Any]]],
+        mode_tag: str,
+        near_sink: list[dict[str, Any]] | None = None,
+        timing_sink: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Deterministically rank prescreened contenders and verify only top winners."""
+        items_sorted = sorted(items, key=lambda x: x[0])
+        entries_by_idx: dict[int, dict[str, Any]] = {}
+        contenders: list[tuple[int, str, str, dict[str, Any]]] = []
+        retained_labels: list[str] = []
+
+        for idx, label, cand_rtl, ps in items_sorted:
+            if not ps["ok"]:
+                entries_by_idx[idx] = {
+                    "round": 0, "repair": 0, "mode": mode_tag,
+                    "area": None, "depth": None, "delay_ps": None,
+                    "status": "SYNTH_FAIL", "tokens": 0,
+                    "note": f"{label}: {eda.summarize_error_note('synthesis', ps['error'])}",
+                }
+                continue
+            prof = ps["prof"]
+            better, reason = eda.is_better_candidate(
+                cand_area=prof["area"],
+                cand_depth=prof["depth"],
+                best_area=best["area"],
+                best_depth=best["depth"],
+                base_depth=base_depth,
+                base_area=base_area,
+                eval_mode=eval_mode,
+                cand_delay_ps=prof.get("delay_ps"),
+                best_delay_ps=best.get("delay_ps"),
+                base_delay_ps=base_delay_ps,
+            )
+            if better and not (prof["area"] < base_area):
+                better = False
+                reason = f"area_not_below_baseline ({prof['area']:.3f} >= {base_area:.3f})"
+            if not better:
+                _record_non_winning_sinks(
+                    cand_rtl, label, prof, base_area, base_depth, eval_mode, base_delay_ps,
+                    near_sink, timing_sink,
+                )
+                entry = {
+                    "round": 0, "repair": 0, "mode": mode_tag,
+                    "area": prof["area"], "depth": prof["depth"],
+                    "delay_ps": prof.get("delay_ps"),
+                    "status": "PRESCREEN_SKIP", "tokens": 0,
+                    "note": f"{label}: {reason}",
+                }
+                entries_by_idx[idx] = entry
+                retained_labels.append(label)
+            else:
+                contenders.append((idx, label, cand_rtl, ps))
+
+        contenders.sort(
+            key=lambda it: _contender_rank_key(
+                it[3]["prof"], base_area, base_depth, eval_mode, base_delay_ps, it[0]
+            )
+        )
+        for idx, label, cand_rtl, ps in contenders:
+            won, entry = _eval_and_accept(
+                cand_rtl, label, mode_tag, near_sink=near_sink,
+                timing_sink=timing_sink, prescreened=ps, **common_kw
+            )
+            entries_by_idx[idx] = entry
+            if won:
+                print(
+                    f"[agent] [{state.get('case_name', top)}] Local {label} WIN: "
+                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                    flush=True,
+                )
+            elif entry.get("status") == "PRESCREEN_SKIP":
+                retained_labels.append(label)
+
+        for idx, label, _cand_rtl, _ps in items_sorted:
+            entry = entries_by_idx[idx]
+            history.append(entry)
+            if label in retained_labels:
+                _log_retained_near_seed(entry, label)
+
     if local_mode in ("rtlil", "full"):
         # Phase 2 & 3: Word-level RTLIL arithmetic transforms
         cmp_sub_seed: str | None = None
-        pending_modes: list[str] = list(RTLIL_ARITH_RULES)
-        mode_idx = 0
-        while mode_idx < len(pending_modes):
-            mode = pending_modes[mode_idx]
-            mode_idx += 1
+        for mode in RTLIL_ARITH_RULES:
+            if mode == "cmp-sub-drop-sweep" and "no_drop_sweep" in ablation:
+                continue
+            if mode == "preadd-retime" and "no_preadd" in ablation:
+                continue
             if mode == "cmp-sub-drop-sweep":
                 # Deterministic coverage sweep: prefix every matched pair except
                 # one, rotating the shared ripple pair over all matched pairs.
-                # All sweep variants derive from the same pre-fusion snapshot.
+                # All sweep variants derive from one cached pre-fusion snapshot
+                # and are prescreened in parallel before verifying the winner.
                 snap = cmp_sub_seed if cmp_sub_seed is not None else best["rtl"]
-                with tempfile.TemporaryDirectory(prefix="rtlil_sweep_probe_") as td:
-                    n_pairs = _count_cmp_sub_pairs(snap, top, td)
-                pending_modes[mode_idx:mode_idx] = [
-                    f"drop-{j}" for j in range(min(n_pairs, 12))
-                ]
+                snap_doc = _get_cached_elab(snap, opts=None)
+                if not snap_doc or top not in snap_doc.get("modules", {}):
+                    continue
+                _, matched_pairs = _collect_cmp_sub_matches(snap_doc["modules"][top])
+                sweep_modes = [f"drop-{j}" for j in range(min(len(matched_pairs), 12))]
+                if not sweep_modes:
+                    continue
+
+                def _run_sweep_item(arg: tuple[int, str]):
+                    idx, smode = arg
+                    with tempfile.TemporaryDirectory(prefix=f"rtlil_{smode}_") as td:
+                        scand = _generate_arith_candidate(
+                            snap, baseline_rtl, top, smode, td, pre_elab_doc=snap_doc
+                        )
+                    if not scand:
+                        return None
+                    ps = _prescreen_candidate(
+                        scand, smode, top, work_dir, eda_timeout, eval_mode, constr_path
+                    )
+                    return (idx, smode, scand, ps)
+
+                tasks = list(enumerate(sweep_modes))
+                if workers > 1 and len(tasks) > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+                        raw_items = list(pool.map(_run_sweep_item, tasks))
+                else:
+                    raw_items = [_run_sweep_item(t) for t in tasks]
+                batch = [it for it in raw_items if it is not None]
+                if batch:
+                    _commit_prescreened_batch(
+                        batch, "local_rtlil",
+                        near_sink=local_near_seeds, timing_sink=local_timing_seeds,
+                    )
                 continue
+
             seed_for_mode = best["rtl"]
             is_cmp_sub_mode = (
                 mode in ("hybrid-cmp-sub", "cmp-sub-all-sklansky")
@@ -2400,8 +2853,25 @@ def run_local_cross_layer(
                 if cmp_sub_seed is None:
                     cmp_sub_seed = best["rtl"]
                 seed_for_mode = cmp_sub_seed
+            elab_opts = (
+                "opt -full"
+                if mode == "addsub-mux-share" and not _has_explicit_xz(seed_for_mode)
+                else None
+            )
+            cached_doc = _get_cached_elab(seed_for_mode, opts=elab_opts)
+            if not cached_doc:
+                continue
             with tempfile.TemporaryDirectory(prefix=f"rtlil_{mode}_") as td:
-                cand = _generate_arith_candidate(seed_for_mode, baseline_rtl, top, mode, td)
+                cand = _generate_arith_candidate(
+                    seed_for_mode, baseline_rtl, top, mode, td, pre_elab_doc=cached_doc
+                )
+                if not cand and mode == "preadd-retime":
+                    dff_opts = "opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean"
+                    dff_doc = _get_cached_elab(seed_for_mode, opts=dff_opts)
+                    if dff_doc:
+                        cand = _generate_arith_candidate(
+                            seed_for_mode, baseline_rtl, top, mode, td, pre_elab_doc=dff_doc
+                        )
             if not cand:
                 continue
             won, entry = _eval_and_accept(
@@ -2447,7 +2917,8 @@ def run_local_cross_layer(
                     ):
                         with tempfile.TemporaryDirectory(prefix=f"rtlil_{variant_mode}_") as td:
                             vcand = _generate_arith_candidate(
-                                seed_for_mode, baseline_rtl, top, variant_mode, td
+                                seed_for_mode, baseline_rtl, top, variant_mode, td,
+                                pre_elab_doc=cached_doc,
                             )
                         if not vcand:
                             continue
@@ -2465,69 +2936,98 @@ def run_local_cross_layer(
 
     # Phase 4: ABC refinement (both `abc` and `full` modes).  Seeds are the
     # deduplicated [current best, original baseline], the small timing-violating
-    # near-seed portfolio and the delay-improved area-near seeds.  A near seed
-    # runs only the single cheap sharing recipe to bound wall-clock cost;
-    # timing-favorable seeds run the full recipe list because that is where
-    # the area recovery usually comes from.
+    # near-seed portfolio and the delay-improved area-near seeds.  Each seed is
+    # elaborated/partitioned once and its recipes are prescreened in parallel
+    # with unique per-seed labels before deterministically verifying the winner.
     if local_mode in ("abc", "full"):
         recipes = _active_abc_recipes(bool(state.get("deep_local", False)))
         seeds: list[dict[str, Any]] = []
         seen_seed_keys: set[str] = set()
 
-        def _add_seed(rtl: str, origin: str, area: float | None = None) -> None:
+        def _add_seed(rtl: str, origin: str, area: float | None = None, kind: str = "") -> None:
             key = _local_seed_key(rtl)
             if not key or key in seen_seed_keys:
                 return
             seen_seed_keys.add(key)
-            seeds.append({"rtl": rtl, "origin": origin, "area": area})
+            seeds.append({"rtl": rtl, "origin": origin, "kind": kind or origin, "area": area})
 
-        _add_seed(best["rtl"], "best", best.get("area"))
-        _add_seed(baseline_rtl, "baseline", base_area)
-        for near in local_near_seeds:
-            _add_seed(near["rtl"], "near", near.get("area"))
-        for timing in local_timing_seeds:
-            _add_seed(timing["rtl"], "timing", timing.get("area"))
+        _add_seed(best["rtl"], "best", best.get("area"), kind="best")
+        _add_seed(baseline_rtl, "baseline", base_area, kind="baseline")
+        for idx_n, near in enumerate(local_near_seeds):
+            origin_n = "near" if idx_n == 0 else f"near{idx_n + 1}"
+            _add_seed(near["rtl"], origin_n, near.get("area"), kind="near")
+        if "no_timing_seeds" not in ablation:
+            for idx_t, timing in enumerate(local_timing_seeds):
+                origin_t = "timing" if idx_t == 0 else f"timing{idx_t + 1}"
+                _add_seed(timing["rtl"], origin_t, timing.get("area"), kind="timing")
+
         for seed in seeds:
             origin = seed["origin"]
+            kind = seed["kind"]
             seed_recipes = recipes
-            if origin == "near":
+            if kind == "near":
                 seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
-            # Seeds that have already become >1% larger than the best accepted
-            # candidate cannot plausibly win; skip them to bound wall-clock.
+            # Auxiliary seeds are pruned to bound wall-clock while preserving
+            # baseline (always eligible) and timing seeds (prefix trees start
+            # slightly wider and often shrink 3-4% under CMOS4/MFS mapping).
+            prune_ratio = 1.04 if kind == "timing" else 1.01
             if (
-                origin != "best"
+                kind not in ("best", "baseline")
                 and seed.get("area") is not None
-                and float(seed["area"]) > float(best["area"]) * 1.01
+                and float(seed["area"]) > float(best["area"]) * prune_ratio
             ):
                 continue
-            for recipe_name, recipe_cmd in seed_recipes:
-                label = recipe_name if origin == "best" else f"{recipe_name}__{origin}"
-                with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
-                    cand = _generate_xsafe_abc_candidate(
-                        seed["rtl"], baseline_rtl, top, recipe_name, recipe_cmd, td
-                    )
-                if not cand:
+
+            with tempfile.TemporaryDirectory(prefix=f"abc_prep_{origin}_") as prep_dir:
+                cached_doc = elab_cache.get((_local_seed_key(seed["rtl"]), None))
+                prepared = _prepare_xsafe_seed(
+                    seed["rtl"], baseline_rtl, top, prep_dir, pre_elab_doc=cached_doc
+                )
+                if not prepared:
                     continue
-                won, entry = _eval_and_accept(cand, label, "local_abc", **common_kw)
-                history.append(entry)
-                if won:
-                    print(
-                        f"[agent] [{state.get('case_name', top)}] Local {label} WIN: "
-                        f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
-                        flush=True,
+
+                def _run_recipe_item(arg: tuple[int, tuple[str, str]]):
+                    idx, (recipe_name, recipe_cmd) = arg
+                    label = recipe_name if origin == "best" else f"{recipe_name}__{origin}"
+                    with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
+                        rcand = _run_xsafe_abc_from_prepared(prepared, recipe_name, recipe_cmd, td)
+                    if not rcand:
+                        return None
+                    ps = _prescreen_candidate(
+                        rcand, label, top, work_dir, eda_timeout, eval_mode, constr_path
                     )
+                    return (idx, label, rcand, ps)
+
+                tasks = list(enumerate(seed_recipes))
+                if workers > 1 and len(tasks) > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+                        raw_items = list(pool.map(_run_recipe_item, tasks))
+                else:
+                    raw_items = [_run_recipe_item(t) for t in tasks]
+                batch = [it for it in raw_items if it is not None]
+                if batch:
+                    _commit_prescreened_batch(batch, "local_abc")
 
     best["history"] = history
     best["elapsed_sec"] = time.time() - t0
     return best
 
 
-def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str, Any] | None:
-    """Pull a near_best candidate back under base_depth with zero-token rewrites.
+def _mini_rescue_enabled() -> bool:
+    raw = os.environ.get("OPTI_MINI_RESCUE")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
-    ABC level/balance recipes are tried first; if pure gate-level rewriting
-    cannot flatten a wide carry chain, selective word-level Brent-Kung
-    replacement is used as a final fallback.
+
+def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Pull a near_best candidate back under base timing/depth with zero-token rewrites.
+
+    When `OPTI_MINI_RESCUE` is enabled (default), runs a parallel Mini Cross-Layer
+    Rescue covering both STA-aware ABC recipes (`xsafe-share`, `xsafe-simple-bal`,
+    `xsafe-cmos-dch`, `xsafe-gates-mfs`, `xsafe-synch2`, `xsafe-abc-D1`, etc.)
+    and word-level prefix transforms (`kogge-stone-arith`, `bk-widest`, `bk-all12`),
+    ranking prescreened contenders by 0.5*area + 0.3*timing before formal/sim verification.
     """
     top = state["top"]
     baseline_rtl = state["baseline_rtl"]
@@ -2541,11 +3041,14 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
     constr_path = str(state.get("constr_path", "") or "")
     base_delay_ps = state.get("base_delay_ps")
     best_delay_ps = state.get("best_delay_ps")
+    eda_timeout = int(state.get("eda_timeout", 120))
+    r_idx = int(state.get("round_idx", 1))
+    mini_rescue = _mini_rescue_enabled()
 
-    def _accept_candidate(cand: str | None, rname: str) -> dict[str, Any] | None:
+    def _prescreen_rescue(cand: str | None, rname: str) -> dict[str, Any] | None:
         if not cand:
             return None
-        rdir = os.path.join(work_dir, f"rescue_r{state.get('round_idx', 1)}_{rname}")
+        rdir = os.path.join(work_dir, f"rescue_r{r_idx}_{rname}")
         os.makedirs(rdir, exist_ok=True)
         cpath = os.path.join(rdir, "cand.v")
         with open(cpath, "w", encoding="utf-8") as fh:
@@ -2554,7 +3057,7 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
         if not syn_ok:
             return None
         prof = eda.synthesize_and_profile(
-            cpath, top, rdir, tag=rname, timeout=int(state.get("eda_timeout", 120)),
+            cpath, top, rdir, tag=rname, timeout=eda_timeout,
             eval_mode=eval_mode, constr_path=constr_path,
         )
         if not prof["ok"]:
@@ -2569,23 +3072,32 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
         )
         if not better:
             return None
+        if base_area is not None and not (prof["area"] < base_area):
+            return None
+        return {
+            "cand": cand, "rname": rname, "rdir": rdir, "cpath": cpath,
+            "prof": prof, "reason": reason,
+        }
+
+    def _verify_rescue(item: dict[str, Any]) -> dict[str, Any] | None:
         eq = eda.check_equivalence(
             gold_rtl=baseline_path,
-            opt_rtl=cpath,
+            opt_rtl=item["cpath"],
             top=top,
-            equiv_dir=os.path.join(rdir, "equiv"),
+            equiv_dir=os.path.join(item["rdir"], "equiv"),
             tb_file=state.get("tb_file", ""),
             equiv_tb_mode=state.get("equiv_tb_mode", "file"),
             env_file=state.get("env_file", ".env"),
-            timeout=int(state.get("eda_timeout", 120)),
+            timeout=eda_timeout,
             circuit_type=state.get("circuit_type", "auto"),
             enable_formal=bool(state.get("enable_formal", True)),
             formal_timeout=int(state.get("formal_timeout", 12)),
         )
         if not eq["ok"]:
             return None
+        prof = item["prof"]
         return {
-            "rtl": cand,
+            "rtl": item["cand"],
             "area": prof["area"],
             "seq_area": prof.get("seq_area", 0.0),
             "depth": prof["depth"],
@@ -2595,33 +3107,96 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             "equiv_status": eq["status"],
             "equiv_evidence": eq.get("evidence", ""),
             "equiv_src": eq["tb_source"],
-            "recipe": rname,
-            "reason": reason,
+            "recipe": item["rname"],
+            "reason": item["reason"],
         }
 
     recipe_map = dict(XSAFE_ABC_RECIPES)
-    # Ordered by depth-recovery efficiency (fastest/most effective first).
-    target_recipes = [
-        ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
-        ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
-        ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
-        ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
-        ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
-    ]
-    for rname, rcmd in target_recipes:
-        with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:
-            cand = _generate_xsafe_abc_candidate(near_rtl, baseline_rtl, top, rname, rcmd, td)
-        result = _accept_candidate(cand, rname)
-        if result:
-            return result
-    # Word-level fallback: selective Brent-Kung on the widest $add, or on all
-    # wide (>=12-bit) $add cells, after pure ABC recipes proved insufficient.
-    for mode in ("bk-widest", "bk-all12"):
-        with tempfile.TemporaryDirectory(prefix=f"rescue_{mode}_") as td:
-            cand = _generate_arith_candidate(near_rtl, baseline_rtl, top, mode, td)
-        result = _accept_candidate(cand, mode)
-        if result:
-            return result
+    if mini_rescue:
+        target_recipes = [
+            ("xsafe-share", recipe_map["xsafe-share"]),
+            ("xsafe-simple-bal", recipe_map["xsafe-simple-bal"]),
+            ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
+            ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
+            ("xsafe-synch2", recipe_map["xsafe-synch2"]),
+            ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
+            ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
+            ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
+            ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
+            ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
+        ]
+        arith_modes = ("kogge-stone-arith", "bk-widest", "bk-all12")
+    else:
+        target_recipes = [
+            ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
+            ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
+            ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
+            ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
+            ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
+        ]
+        arith_modes = ("bk-widest", "bk-all12")
+
+    contenders: list[tuple[int, dict[str, Any]]] = []
+    workers = _local_workers()
+    with tempfile.TemporaryDirectory(prefix="rescue_prep_") as prep_dir:
+        prepared = _prepare_xsafe_seed(near_rtl, baseline_rtl, top, prep_dir)
+        if prepared:
+            if mini_rescue and workers > 1:
+                def _run_abc(arg: tuple[int, tuple[str, str]]):
+                    idx, (rname, rcmd) = arg
+                    with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:
+                        cand = _run_xsafe_abc_from_prepared(prepared, rname, rcmd, td)
+                    ps = _prescreen_rescue(cand, rname)
+                    return (idx, ps) if ps else None
+
+                with ThreadPoolExecutor(max_workers=min(workers, len(target_recipes))) as pool:
+                    for res in pool.map(_run_abc, enumerate(target_recipes)):
+                        if res is not None:
+                            contenders.append(res)
+            else:
+                for idx, (rname, rcmd) in enumerate(target_recipes):
+                    with tempfile.TemporaryDirectory(prefix=f"rescue_{rname}_") as td:
+                        cand = _run_xsafe_abc_from_prepared(prepared, rname, rcmd, td)
+                    ps = _prescreen_rescue(cand, rname)
+                    if ps:
+                        if not mini_rescue:
+                            verified = _verify_rescue(ps)
+                            if verified:
+                                return verified
+                        else:
+                            contenders.append((idx, ps))
+
+    if mini_rescue or not contenders:
+        with tempfile.TemporaryDirectory(prefix="rescue_bk_elab_") as elab_td:
+            bk_doc = _elaborate_json(near_rtl, top, elab_td)
+        if bk_doc:
+            base_idx = len(target_recipes)
+            for off, mode in enumerate(arith_modes):
+                with tempfile.TemporaryDirectory(prefix=f"rescue_{mode}_") as td:
+                    cand = _generate_arith_candidate(
+                        near_rtl, baseline_rtl, top, mode, td, pre_elab_doc=bk_doc
+                    )
+                ps = _prescreen_rescue(cand, mode)
+                if ps:
+                    if not mini_rescue:
+                        verified = _verify_rescue(ps)
+                        if verified:
+                            return verified
+                    else:
+                        contenders.append((base_idx + off, ps))
+
+    if not contenders:
+        return None
+    ref_area = base_area if base_area is not None else best_area
+    contenders.sort(
+        key=lambda it: _contender_rank_key(
+            it[1]["prof"], ref_area, base_depth, eval_mode, base_delay_ps, it[0]
+        )
+    )
+    for _idx, item in contenders:
+        verified = _verify_rescue(item)
+        if verified:
+            return verified
     return None
 
 
@@ -2680,81 +3255,90 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
         ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
         ("xsafe-share", recipe_map["xsafe-share"]),
     ]
+    if _mini_rescue_enabled():
+        recipes.extend([
+            ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
+            ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
+        ])
     best_result: dict[str, Any] | None = None
-    for rname, rcmd in recipes:
-        with tempfile.TemporaryDirectory(prefix=f"polish_{rname}_") as td:
-            cand = _generate_xsafe_abc_candidate(rtl, baseline_rtl, top, rname, rcmd, td)
-        if not cand:
-            continue
-        pdir = os.path.join(work_dir, f"polish_r{state.get('round_idx', 1)}_{rname}")
-        os.makedirs(pdir, exist_ok=True)
-        cpath = os.path.join(pdir, "cand.v")
-        with open(cpath, "w", encoding="utf-8") as fh:
-            fh.write(cand.rstrip() + "\n")
-        syn_ok, _ = eda.quick_syntax_check(cpath)
-        if not syn_ok:
-            continue
-        prof = eda.synthesize_and_profile(
-            cpath, top, pdir, tag=rname, timeout=int(state.get("eda_timeout", 120)),
-            eval_mode=eval_mode, constr_path=constr_path,
-        )
-        if not prof["ok"]:
-            continue
-        better, reason = eda.is_better_candidate(
-            prof["area"], prof["depth"], cur_area, cur_depth, base_depth,
-            base_area=(float(state["base_area"]) if state.get("base_area") is not None else None),
-            eval_mode=eval_mode,
-            cand_delay_ps=prof.get("delay_ps"),
-            best_delay_ps=cur_delay_ps,
-            base_delay_ps=base_delay_ps,
-        )
-        if not better:
-            continue
-        if (
-            eval_mode == "full_sta"
-            and cur_delay_ps is not None
-            and base_delay_ps is not None
-            and prof.get("delay_ps") is not None
-        ):
-            timing_safe = _polish_delay_allowed(
-                cur_area, float(cur_delay_ps), float(prof["area"]), float(prof["delay_ps"]), float(base_delay_ps)
+    with tempfile.TemporaryDirectory(prefix="polish_prep_") as prep_dir:
+        prepared = _prepare_xsafe_seed(rtl, baseline_rtl, top, prep_dir)
+        if not prepared:
+            return None
+        for rname, rcmd in recipes:
+            with tempfile.TemporaryDirectory(prefix=f"polish_{rname}_") as td:
+                cand = _run_xsafe_abc_from_prepared(prepared, rname, rcmd, td)
+            if not cand:
+                continue
+            pdir = os.path.join(work_dir, f"polish_r{state.get('round_idx', 1)}_{rname}")
+            os.makedirs(pdir, exist_ok=True)
+            cpath = os.path.join(pdir, "cand.v")
+            with open(cpath, "w", encoding="utf-8") as fh:
+                fh.write(cand.rstrip() + "\n")
+            syn_ok, _ = eda.quick_syntax_check(cpath)
+            if not syn_ok:
+                continue
+            prof = eda.synthesize_and_profile(
+                cpath, top, pdir, tag=rname, timeout=int(state.get("eda_timeout", 120)),
+                eval_mode=eval_mode, constr_path=constr_path,
             )
-        else:
-            timing_safe = _polish_depth_allowed(
-                cur_area, cur_depth, float(prof["area"]), int(prof["depth"]), base_depth,
+            if not prof["ok"]:
+                continue
+            better, reason = eda.is_better_candidate(
+                prof["area"], prof["depth"], cur_area, cur_depth, base_depth,
+                base_area=(float(state["base_area"]) if state.get("base_area") is not None else None),
+                eval_mode=eval_mode,
+                cand_delay_ps=prof.get("delay_ps"),
+                best_delay_ps=cur_delay_ps,
+                base_delay_ps=base_delay_ps,
             )
-        if not timing_safe:
-            continue
-        eq = eda.check_equivalence(
-            gold_rtl=baseline_path,
-            opt_rtl=cpath,
-            top=top,
-            equiv_dir=os.path.join(pdir, "equiv"),
-            tb_file=state.get("tb_file", ""),
-            equiv_tb_mode=state.get("equiv_tb_mode", "file"),
-            env_file=state.get("env_file", ".env"),
-            timeout=int(state.get("eda_timeout", 120)),
-            circuit_type=state.get("circuit_type", "auto"),
-            enable_formal=bool(state.get("enable_formal", True)),
-            formal_timeout=int(state.get("formal_timeout", 12)),
-        )
-        if not eq["ok"]:
-            continue
-        cur_area = float(prof["area"])
-        cur_depth = int(prof["depth"])
-        cur_delay_ps = prof.get("delay_ps")
-        best_result = {
-            "rtl": cand,
-            "area": cur_area,
-            "seq_area": prof.get("seq_area", 0.0),
-            "depth": cur_depth,
-            "delay_ps": cur_delay_ps,
-            "crit_path_summary": prof.get("crit_path_summary", ""),
-            "summary": prof["summary"],
-            "equiv_status": eq["status"],
-            "equiv_evidence": eq.get("evidence", ""),
-            "equiv_src": eq["tb_source"],
-            "recipe": rname,
-            "reason": reason,
-        }
+            if not better:
+                continue
+            if (
+                eval_mode == "full_sta"
+                and cur_delay_ps is not None
+                and base_delay_ps is not None
+                and prof.get("delay_ps") is not None
+            ):
+                timing_safe = _polish_delay_allowed(
+                    cur_area, float(cur_delay_ps), float(prof["area"]), float(prof["delay_ps"]), float(base_delay_ps)
+                )
+            else:
+                timing_safe = _polish_depth_allowed(
+                    cur_area, cur_depth, float(prof["area"]), int(prof["depth"]), base_depth,
+                )
+            if not timing_safe:
+                continue
+            eq = eda.check_equivalence(
+                gold_rtl=baseline_path,
+                opt_rtl=cpath,
+                top=top,
+                equiv_dir=os.path.join(pdir, "equiv"),
+                tb_file=state.get("tb_file", ""),
+                equiv_tb_mode=state.get("equiv_tb_mode", "file"),
+                env_file=state.get("env_file", ".env"),
+                timeout=int(state.get("eda_timeout", 120)),
+                circuit_type=state.get("circuit_type", "auto"),
+                enable_formal=bool(state.get("enable_formal", True)),
+                formal_timeout=int(state.get("formal_timeout", 12)),
+            )
+            if not eq["ok"]:
+                continue
+            cur_area = float(prof["area"])
+            cur_depth = int(prof["depth"])
+            cur_delay_ps = prof.get("delay_ps")
+            best_result = {
+                "rtl": cand,
+                "area": cur_area,
+                "seq_area": prof.get("seq_area", 0.0),
+                "depth": cur_depth,
+                "delay_ps": cur_delay_ps,
+                "crit_path_summary": prof.get("crit_path_summary", ""),
+                "summary": prof["summary"],
+                "equiv_status": eq["status"],
+                "equiv_evidence": eq.get("evidence", ""),
+                "equiv_src": eq["tb_source"],
+                "recipe": rname,
+                "reason": reason,
+            }
     return best_result

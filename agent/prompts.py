@@ -174,7 +174,30 @@ def _timing_rail(state: dict[str, Any]) -> str:
     return "delay_ps <= 基线" if _is_full_sta(state) else "ltp <= 基线"
 
 
+def _compact_prompt_enabled() -> bool:
+    """Deduplicated compact full_sta prompt (opt out via OPTI_COMPACT_PROMPT=0 for ablation)."""
+    raw = os.environ.get("OPTI_COMPACT_PROMPT")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def _bare_prompt_enabled() -> bool:
+    """Bare prompt ablation switch (OPTI_BARE_PROMPT=1 drops tactical cards & STA guidance)."""
+    raw = os.environ.get("OPTI_BARE_PROMPT")
+    if raw is None:
+        return False
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
 def _full_sta_note() -> str:
+    if _compact_prompt_enabled():
+        return (
+            "### 完整面积与 ABC Liberty STA 约束（full_sta）\n"
+            "- 完整面积含 `dfflibmap` 寄存器；时序硬红线为 `delay_ps <= 基线`（`ltp` 仅参考）。\n"
+            "- 避免堆叠 `OAI33_X1`/`AOI222_X1`/`FA`/`HA` 慢复合门、高扇出、单器加减融合、减法借位代比较或操作数门控入进位链；"
+            "不盲目删寄存器（除非能证明逐拍等价且 `delay_ps <= 基线`，如等深度延迟链预加前移）。综合已 `synth -flatten`，勿靠子模块层级控映射。"
+        )
     return (
         "### 完整面积与 ABC Liberty STA 专项约束（full_sta 原生口径）\n"
         "- **面积包含 `dfflibmap` 映射后的寄存器面积**：高 `seq_area` 不等于优先砍寄存器。"
@@ -192,7 +215,7 @@ def _full_sta_note() -> str:
 
 def _seq_area_guidance(state: dict[str, Any], stage: str = "base") -> str:
     """Full-STA-only guidance when registers dominate total area."""
-    if not _is_full_sta(state):
+    if not _is_full_sta(state) or _bare_prompt_enabled():
         return ""
     if stage == "best":
         area = state.get("best_area", state.get("base_area"))
@@ -212,6 +235,12 @@ def _seq_area_guidance(state: dict[str, Any], stage: str = "base") -> str:
     pct = seq_f / area_f * 100.0
     if pct < HIGH_SEQ_AREA_PCT:
         return ""
+    if _compact_prompt_enabled():
+        return (
+            f"\n\n### 高 seq_area 提示（{label} {seq_f:.3f}/{area_f:.3f} µm² = {pct:.1f}%）\n"
+            "- 优先做旧状态单次译码、共享互斥 `±1`、拆分慢复合门/高扇出，或可逐拍证明的流水线前移预加；"
+            "不盲目删状态位或改变复位/握手节拍。"
+        )
     return (
         f"\n\n### 高 seq_area 占比专项诊断（{label} {seq_f:.3f}/{area_f:.3f} µm² = {pct:.1f}%）\n"
         "- **先看边界与组合控制，不要先砍寄存器**：历史 24/24 个降低 `seq_area` 的候选均因 `delay_ps` "
@@ -227,7 +256,19 @@ def _seq_area_guidance(state: dict[str, Any], stage: str = "base") -> str:
 def format_tactical_hints(state: dict[str, Any]) -> str:
     ctype = state.get("circuit_type", "comb")
     is_full_sta = _is_full_sta(state)
-    base_hints = SEQ_HINTS if ctype == "seq" else COMB_HINTS
+    if _bare_prompt_enabled():
+        return (
+            "- 在保证功能 100% 等价与不恶化时序护栏的前提下，尽量降低综合面积。"
+        )
+    if _compact_prompt_enabled():
+        base_hints = (
+            "- **时序铁律**：保持每拍接口时序、复位初值与未复位保持行为 100% 不变；"
+            "优先旧状态单次译码、共享互斥 `±1` 与组合公共子表达式、解耦慢复合门与高扇出。"
+            if ctype == "seq" else
+            "- **组合重点**：挖掘公共子表达式共享 (CSE)、退化分支合并、布尔化简、位宽清理与关键路径平衡，严守边界条件。"
+        )
+    else:
+        base_hints = SEQ_HINTS if ctype == "seq" else COMB_HINTS
     if state.get("strategy") == "langgraph_v1":
         return base_hints + ("\n\n" + _full_sta_note() if is_full_sta else "")
 
@@ -236,7 +277,15 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
     for tag in tags[:2]:
         card = TACTICAL_CARDS.get(tag)
         if card:
-            sections.append(f"### {card['title']}\n{card['card']}")
+            if _compact_prompt_enabled():
+                # Keep the constructive rewriting lines and trim repeated negative stats
+                card_lines = [
+                    ln for ln in card["card"].splitlines()
+                    if not any(k in ln for k in ("历史 24/24", "29/29 个候选", "4/4 全部", "历史同类改写"))
+                ]
+                sections.append(f"### {card['title']}\n" + "\n".join(card_lines))
+            else:
+                sections.append(f"### {card['title']}\n{card['card']}")
     text = "\n\n".join(sections)
     focus = state.get("portfolio_focus", "")
     if focus in PORTFOLIO_DIRECTIVES:
