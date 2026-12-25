@@ -91,14 +91,14 @@ def _count_wide_arith_ops(clean_code: str) -> tuple[int, int]:
 
     # Ignore constant +1 / -1 increments like cnt + 1, SP - 1'b1
     add_ops = 0
-    for m in re.finditer(r"([A-Za-z0-9_\[\]:\)\$']+)\s*\+\s*([A-Za-z0-9_\[\]:\(\$'~]+)", stripped):
+    for m in re.finditer(r"([A-Za-z0-9_\[\]:\)\$'}]+)\s*\+\s*([A-Za-z0-9_\[\]:\(\$'~{]+)", stripped):
         rhs = m.group(2).strip()
         if re.fullmatch(r"(?:\d+'[bdh]0*1|'d1|'b1|1)", rhs):
             continue
         add_ops += 1
 
     sub_ops = 0
-    for m in re.finditer(r"([A-Za-z0-9_\[\]:\)\$']+)\s*-\s*([A-Za-z0-9_\[\]:\(\$'~]+)", stripped):
+    for m in re.finditer(r"([A-Za-z0-9_\[\]:\)\$'}]+)\s*-\s*([A-Za-z0-9_\[\]:\(\$'~{]+)", stripped):
         lhs = m.group(1).strip()
         rhs = m.group(2).strip()
         # Exclude range syntax like [WIDTH-1:0] or [N-2:0]
@@ -229,6 +229,62 @@ def _detect_single_bit_wide_regs(clean_code: str) -> list[str]:
             wide_regs.append(name)
 
     return wide_regs
+
+
+def _detect_structural_hints(
+    clean_code: str,
+    circuit_type: str,
+    seq_blocks: list[str],
+    *,
+    add_ops: int,
+    sub_ops: int,
+    strict_cmp_ops: int,
+    three_op_add_count: int,
+    neg_add_count: int,
+    has_if_else: bool,
+    has_reg_array: bool,
+    has_zero_detect: bool,
+    has_seq_blocking: bool,
+    has_seq_iter_fsm: bool,
+    single_bit_wide_regs: list[str],
+) -> list[str]:
+    """Extract generic structural bottleneck tags to steer LLM microarchitecture rewrites.
+
+    Purely syntactic/structural; never references benchmark, module, or signal names.
+    """
+    hints: list[str] = []
+    if circuit_type == "seq" and neg_add_count >= 2 and (has_seq_iter_fsm or has_seq_blocking):
+        hints.append("iter_multi_twos_comp")
+    if has_if_else and add_ops >= 1 and sub_ops >= 1 and has_zero_detect:
+        hints.append("mutex_addsub_zero_check")
+    if strict_cmp_ops >= 3 and sub_ops >= 3:
+        hints.append("cascaded_cmp_sub")
+    if circuit_type == "seq" and three_op_add_count >= 2:
+        hints.append("pipelined_multi_op_add")
+    if circuit_type == "seq" and add_ops >= 1 and (sub_ops >= 1 or has_reg_array):
+        # Detect combinational sum/diff feeding a sequential accumulator update
+        if re.search(r"\b([A-Za-z_]\w*)\s*<=\s*\1\s*\+\s*[A-Za-z_]\w*", "\n".join(seq_blocks)):
+            hints.append("serial_arith_into_acc")
+    has_explicit_xz = bool(re.search(r"(?:\d+\s*)?'[bdhBDH][0-9a-fA-F_xXzZ?]*[xXzZ?]", clean_code))
+    if circuit_type == "seq" and has_seq_blocking and has_reg_array and has_explicit_xz:
+        hints.append("blocking_mem_with_xz")
+    if circuit_type == "seq":
+        # Generic 1-bit flag register that mirrors a counter's zero/non-zero state:
+        # e.g., initialized to 0, set to 1 when counter gets non-zero, cleared to 0 when counter gets 0.
+        combined_seq = "\n".join(seq_blocks)
+        one_bit_regs = re.findall(r"\b(?:reg|logic)\s+([A-Za-z_]\w*)\s*;", clean_code)
+        cnt_regs = re.findall(r"\b([A-Za-z_]\w*)\s*<=\s*\1\s*\+\s*(?:1|\d+'[bdh]0*1|'d1|'b1)\b", combined_seq)
+        has_flag_mirror = False
+        for fr in set(one_bit_regs):
+            if re.search(rf"\b{re.escape(fr)}\s*<=\s*(?:1'b1|'b1|1)\b", combined_seq) and re.search(
+                rf"\b{re.escape(fr)}\s*<=\s*(?:1'b0|'b0|0)\b", combined_seq
+            ):
+                if cnt_regs:
+                    has_flag_mirror = True
+                    break
+        if has_flag_mirror or single_bit_wide_regs:
+            hints.append("redundant_ctrl_or_wide_reg")
+    return hints
 
 
 def classify_circuit(
@@ -386,6 +442,23 @@ def classify_circuit(
     )
     tags = [tag for tag, _ in ranked[:2]]
 
+    structural_hints = _detect_structural_hints(
+        clean_code,
+        circuit_type,
+        seq_blocks,
+        add_ops=add_ops,
+        sub_ops=sub_ops,
+        strict_cmp_ops=strict_cmp_ops,
+        three_op_add_count=three_op_add_count,
+        neg_add_count=neg_add_count,
+        has_if_else=has_if_else,
+        has_reg_array=has_reg_array,
+        has_zero_detect=has_zero_detect,
+        has_seq_blocking=has_seq_blocking,
+        has_seq_iter_fsm=has_seq_iter_fsm,
+        single_bit_wide_regs=single_bit_wide_regs,
+    )
+
     if tags:
         parts = []
         for t in tags:
@@ -394,6 +467,8 @@ def classify_circuit(
         summary = " | ".join(parts)
     else:
         summary = "通用 RTL（未显著命中特定结构标签）"
+    if structural_hints:
+        summary += f" | 结构瓶颈={','.join(structural_hints)}"
 
     active_reasons = {t: reasons[t] for t in tags}
     return {
@@ -401,4 +476,5 @@ def classify_circuit(
         "scores": scores,
         "reasons": active_reasons,
         "summary": summary,
+        "structural_hints": structural_hints,
     }

@@ -62,6 +62,7 @@ class OptState(TypedDict, total=False):
     archetype_tags: list[str]
     archetype_reasons: dict[str, list[str]]
     archetype_summary: str
+    structural_hints: list[str]
 
     # ---- Current iteration / repair working state ----
     round_idx: int              # 1-based optimization round

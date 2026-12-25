@@ -266,6 +266,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "archetype_tags": cls["tags"],
         "archetype_reasons": cls["reasons"],
         "archetype_summary": cls["summary"],
+        "structural_hints": list(cls.get("structural_hints") or []),
         "model_name": model_name,
         "round_idx": 0 if int(state.get("max_rounds", 3)) <= 0 else 1,
         "repair_idx": 0,
@@ -457,6 +458,58 @@ def _portfolio_rank(
     if item["extract_ok"]:
         return (4, 1e9, 10**6)
     return (5, 1e9, 10**6)
+
+
+def _has_microarch_potential(prof: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Return True if a raw LLM candidate deserves cross-layer backend polish before prescreen skip."""
+    if str(state.get("eval_mode", "demo") or "demo") != "full_sta" or state.get("mock_mode"):
+        return False
+    base_area = float(state.get("base_area", 0.0) or 0.0)
+    best_area = float(state.get("best_area", base_area) or base_area)
+    best_seq = float(state.get("best_seq_area", state.get("base_seq_area", 0.0)) or 0.0)
+    base_delay = state.get("base_delay_ps")
+    best_delay = state.get("best_delay_ps")
+    cand_area = float(prof.get("area", base_area) or base_area)
+    cand_seq = float(prof.get("seq_area", 0.0) or 0.0)
+    cand_delay = prof.get("delay_ps")
+    # Skip expensive cross-layer polish when the LLM produced the exact same
+    # synthesized PPA as baseline (e.g. only deleting already-dead registers).
+    if (
+        abs(cand_area - base_area) < 1e-3
+        and abs(cand_seq - float(state.get("base_seq_area", 0.0) or 0.0)) < 1e-3
+        and (
+            base_delay is None
+            or cand_delay is None
+            or abs(float(cand_delay) - float(base_delay)) < 1e-2
+        )
+    ):
+        return False
+    if best_seq > 0.0 and cand_seq < best_seq - 1e-6:
+        return True
+    if base_area > 0.0 and cand_area < base_area * 0.98:
+        return True
+    if best_area > 0.0 and cand_area < best_area * 0.99:
+        return True
+    if base_delay and cand_delay is not None and float(cand_delay) < float(base_delay) * 0.90:
+        return True
+    if (
+        str(state.get("score_mode", "strict") or "strict") == "weighted"
+        and base_area > 0.0
+        and base_delay
+        and cand_delay is not None
+    ):
+        raw_w = eda.ppa_weighted_score(
+            cand_area, float(cand_delay), base_area, float(base_delay), eval_mode="full_sta"
+        )
+        best_w = (
+            eda.ppa_weighted_score(
+                best_area, float(best_delay), base_area, float(base_delay), eval_mode="full_sta"
+            )
+            if best_delay is not None else 0.0
+        )
+        if raw_w >= max(0.0, best_w - 0.10):
+            return True
+    return False
 
 
 def _ppa_fingerprint(prof: dict[str, Any]) -> tuple[Any, ...]:
@@ -701,6 +754,48 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             base_delay_ps=base_delay_ps, near_best_delay_ps=state.get("near_best_delay_ps"),
             score_mode=score_mode,
         )
+        if not is_better and _has_microarch_potential(prof, state):
+            _log(
+                f"[{case_name}] Portfolio branch {label} raw has microarch potential "
+                f"(area={prof['area']:.3f}, seq={prof['seq_area']:.1f}, delay={prof.get('delay_ps')}); "
+                "running cross-layer polish ..."
+            )
+            xl = local_opt.cross_layer_polish_llm_candidate(
+                code, dict(state), raw_prof=prof
+            )
+            if xl:
+                _log(
+                    f"[{case_name}] Portfolio branch {label} LLM+CrossLayer WIN ({xl['recipe']}): "
+                    f"area={xl['area']:.3f}, delay={xl.get('delay_ps')}, ltp={xl['depth']} ({xl['equiv_src']})"
+                )
+                results.append({
+                    "label": label,
+                    "focus": focus,
+                    "mode_tag": mode_tag,
+                    "prompt": prompt,
+                    "raw": raw_text,
+                    "extract_ok": True,
+                    "synth_ok": True,
+                    "verified_ok": True,
+                    "fail_stage": "",
+                    "status": xl["equiv_status"],
+                    "error": f"__xl_polished__:{xl['recipe']}",
+                    "code": xl["rtl"],
+                    "cand_path": cand_path,
+                    "area": xl["area"],
+                    "seq_area": xl["seq_area"],
+                    "depth": xl["depth"],
+                    "delay_ps": xl.get("delay_ps"),
+                    "crit_path_summary": xl.get("crit_path_summary", ""),
+                    "summary": xl["summary"],
+                    "equiv_status": xl["equiv_status"],
+                    "equiv_log": "",
+                    "equiv_src": xl["equiv_src"],
+                    "equiv_evidence": xl.get("equiv_evidence", ""),
+                    "tokens": btok,
+                    "ltp_steps": [],
+                })
+                continue
         if not is_better and not is_near:
             _log(
                 f"[{case_name}] Portfolio branch {label} PRESCREEN_SKIP: "
@@ -1431,6 +1526,39 @@ def verify_node(state: OptState) -> dict[str, Any]:
             near_best_delay_ps=state.get("near_best_delay_ps"),
             score_mode=score_mode,
         )
+        if not is_better and _has_microarch_potential(prof, state):
+            _log(
+                f"[{case_name}] {tag} raw has microarch potential "
+                f"(area={prof['area']:.3f}, seq={prof['seq_area']:.1f}, delay={prof.get('delay_ps')}); "
+                "running cross-layer polish ..."
+            )
+            xl = local_opt.cross_layer_polish_llm_candidate(
+                state["candidate_rtl"], dict(state), raw_prof=prof
+            )
+            if xl:
+                _log(
+                    f"[{case_name}] {tag} LLM+CrossLayer WIN ({xl['recipe']}): "
+                    f"area={xl['area']:.3f}, delay={xl.get('delay_ps')}, ltp={xl['depth']} ({xl['equiv_src']})"
+                )
+                return {
+                    "candidate_ok": True,
+                    "preverified": False,
+                    "should_repair": False,
+                    "fail_stage": "",
+                    "last_error": f"__xl_polished__:{xl['recipe']}",
+                    "candidate_rtl": xl["rtl"],
+                    "candidate_area": xl["area"],
+                    "candidate_seq_area": xl["seq_area"],
+                    "candidate_depth": xl["depth"],
+                    "candidate_delay_ps": xl.get("delay_ps"),
+                    "candidate_crit_path": xl.get("crit_path_summary", ""),
+                    "candidate_summary": xl["summary"],
+                    "candidate_ltp_steps": [],
+                    "equiv_status": xl["equiv_status"],
+                    "equiv_log_path": "",
+                    "equiv_tb_source": xl["equiv_src"],
+                    "candidate_equiv_evidence": xl.get("equiv_evidence", ""),
+                }
         if not is_better and not is_near:
             _log(
                 f"[{case_name}] {tag} PRESCREEN_SKIP: area={prof['area']:.3f}, "
@@ -1624,7 +1752,12 @@ def evaluate_node(
                 f"[{case_name}] Round {r_idx} NEW BEST: "
                 f"area={best_area:.3f} (base {base_area:.3f}), ltp={best_depth}"
             )
-            if _is_v4_plus(strategy) and not _is_bloated_netlist(
+            already_xl = str(state.get("last_error", "")).startswith("__xl_polished__:")
+            if already_xl:
+                xl_lbl = str(state.get("last_error", "")).split(":", 1)[1]
+                note += f" [LLM+CrossLayer: {xl_lbl}]"
+                compact_best_rtl = state.get("compact_best_rtl") or state.get("baseline_rtl", "")
+            elif _is_v4_plus(strategy) and not _is_bloated_netlist(
                 state["candidate_rtl"], state.get("baseline_rtl", "")
             ):
                 polish_state = dict(state)
@@ -1889,10 +2022,28 @@ def evaluate_node(
         if score_mode == "weighted" and base_area > 0
         else 0.0
     )
-    local_significant = (
-        best_round == 0
-        and accepted
-        and (base_area_gain >= 0.015 or base_delay_gain >= 0.10 or local_weighted >= 0.02)
+    has_struct_hints = bool(state.get("structural_hints"))
+    if score_mode == "weighted" and eval_mode == "full_sta":
+        # In weighted mode keep room for LLM microarchitecture exploration unless
+        # the local engine already achieved a very strong composite gain (W >= +16).
+        local_significant = (
+            best_round == 0
+            and accepted
+            and local_weighted >= 0.16
+        )
+    else:
+        local_significant = (
+            best_round == 0
+            and accepted
+            and (base_area_gain >= 0.015 or base_delay_gain >= 0.10 or local_weighted >= 0.02)
+        )
+    allow_r2_struct = (
+        score_mode == "weighted"
+        and eval_mode == "full_sta"
+        and has_struct_hints
+        and local_weighted < 0.16
+        and total_tokens < 16000
+        and max_rounds > 1
     )
     r1_benign = (
         not made_new_best
@@ -1920,7 +2071,7 @@ def evaluate_node(
             r1_stop_reason = "r1_early_stop_local_significant"
         elif small_comb_saturated:
             r1_stop_reason = "r1_early_stop_small_comb_saturated"
-        elif r1_zero_gain and not pending_stall_skill:
+        elif r1_zero_gain and not pending_stall_skill and not allow_r2_struct:
             r1_stop_reason = "r1_early_stop_zero_gain"
     if r1_stop_reason:
         _log(

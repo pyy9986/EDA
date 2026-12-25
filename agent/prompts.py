@@ -198,12 +198,68 @@ def _bare_prompt_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+_STRUCTURAL_HINT_GUIDANCE: dict[str, str] = {
+    "iter_multi_twos_comp": (
+        "**迭代多二补码(`~x+1`)**：**注意 Yosys `opt_clean` 已自动裁剪未读影子寄存器与只读单 bit 的宽寄存器，"
+        "禁止把轮次浪费在仅删除死寄存器上！** 真正能省 FF/面积的做法：把同步于非零计数的 1-bit 运行标志改为组合 `|cnt`、"
+        "把符号扩展 MSB 寄存器改为 `|lo`、消除 `-abs(x)` 双取反（当条件含 `x[W-1]` 时等价于 `cond ? {1'b1, x} : ~{1'b0, x} + 1`）；"
+        "非关键输出条件取反可改共享 OR-前缀（`orp[0]=0; orp[W-1:1]=orp[W-2:0]|x[W-2:0]; y=x^({W{c}}&orp)`）；"
+        "务必保留 `divisor==0` 与复位边界。"
+    ),
+    "mutex_addsub_zero_check": (
+        "**互斥加减+零检测**：合并重复的 `a+b`/`b+a`；优先**保留并行 `a-b` 与 `a+b`**，"
+        "把 `(a+b)==0` 替换为无进位链零和检测 `~(|((a^b) ^ {(a|b)[W-2:0], 1'b0}))`；"
+        "可用 `{0,a}-{0,b}` 借位与 `a==b` 共享比较；后端会自动施加并行前缀与 ABC9/LUT4 精修。"
+    ),
+    "cascaded_cmp_sub": (
+        "**级联比较-减法链**：保持每级精确 `<` vs `<=` 与位宽截断语义（勿随意改为有符号/非恢复式而破坏截断边界）；"
+        "优先清理重复零扩展与无用高位，使每级仅用最小有效位宽，后端会自动执行借位前缀与 LUT4 精修。"
+    ),
+    "pipelined_multi_op_add": (
+        "**多级流水线宽位加法**：可把前级操作数预加前移，并消除中间级冗余使能（仅末级保留使能），"
+        "或改写为分块预加 + 末级进位跳过/并行前缀；务必保持每个输出延迟周期数与复位初值 100% 不变。"
+    ),
+    "serial_arith_into_acc": (
+        "**串行算术入累加器**：**不要浪费轮次只删未读影子寄存器（Yosys 已自动裁剪），且严禁改动累加使能/空满门控条件！**"
+        "若存在 `a+b`、`a-b`、`b-a`、`a>b` 再进累加器，可折叠为单受控加减器："
+        "`d = {1'b0, a} + (op_sub ? {1'b1, ~b} : {1'b0, b}) + op_sub; neg = op_sub & d[W]; mag = d ^ {(W+1){neg}};`"
+        "**切勿单独生成 `term = mag + neg; acc <= acc + term;`（会多一级串联加法器！）**，"
+        "请直接把 `+ neg` 折入累加器：`acc_next = (first ? 0 : acc) + {pad, mag} + neg;`（单级加法完成，省面积又降延时）。"
+    ),
+    "blocking_mem_with_xz": (
+        "**阻塞赋值存储控制(含'x)**：展开为旧状态单次译码 + 共享指针 `±1` + 精确写使能，"
+        "100% 保留所有 `'x` 赋值分支、以及复位分支中原本未赋值寄存器的保持语义。"
+    ),
+    "redundant_ctrl_or_wide_reg": (
+        "**潜在冗余寄存器**：**Yosys `opt_clean` 已自动裁剪未读影子寄存器与只读单 bit 的宽寄存器，"
+        "禁止把轮次浪费在仅删除死寄存器上！** 请集中精力替换真正存活的冗余状态："
+        "恒等于 `|cnt` 的 1-bit 运行标志、恒等于 `|lo` 的符号扩展 MSB 寄存器，或重复的算术/控制译码，"
+        "并核对复位与握手周期逐拍等价。"
+    ),
+}
+
+
+def _structural_hints_guidance(state: dict[str, Any]) -> str:
+    if not _is_full_sta(state) or not _is_weighted_score(state) or _bare_prompt_enabled():
+        return ""
+    hints = list(state.get("structural_hints") or [])
+    if not hints:
+        return ""
+    lines = ["\n\n### 微架构突破指引（后端将自动叠加并行前缀 + ABC9/LUT4/MFS2 精修，请专注结构重构）"]
+    for h in hints:
+        txt = _STRUCTURAL_HINT_GUIDANCE.get(h)
+        if txt:
+            lines.append(f"- {txt}")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
 def _full_sta_note(weighted: bool = False) -> str:
     if _compact_prompt_enabled():
         if weighted:
             return (
                 "### full_sta 加权要点\n"
-                "- 优先结构重构：去死寄存器/合并公共使能、并行前缀解耦迟到信号、预加前移、共享比较与减法、旧状态单次译码与慢门/高扇出拆分；`synth -flatten` 已展平层级。"
+                "- 优先结构重构：消冗余寄存器/标志/死影子、合并重复算子与公共使能、无进位零和检测、串行算术折入进位、旧状态单次译码与流水使能下沉；"
+                "后端会自动对你输出的清晰行为级 RTL 施加并行前缀与 ABC9/LUT4/MFS2 精修，`synth -flatten` 已展平层级。"
             )
         return (
             "### 完整面积与 ABC Liberty STA 约束（full_sta）\n"
@@ -346,6 +402,7 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
             text += "\n\n### 历史失败反模式警示（务必避开）\n" + "\n".join(f"- {a}" for a in a_hints)
     if is_full_sta:
         text += "\n\n" + _full_sta_note(_is_weighted_score(state))
+        text += _structural_hints_guidance(state)
     text += _four_state_guard(state)
     return text
 

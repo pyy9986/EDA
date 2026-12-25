@@ -959,7 +959,8 @@ def test_scenarios() -> None:
         assert set(local_opt.XSAFE_STA_AWARE_RECIPES) == {"xsafe-cmos-dch", "xsafe-gates-mfs", "xsafe-synch2"}
         assert set(local_opt.XSAFE_LUT_SYN_RECIPES) == {
             "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
-            "xsafe-gates-bal-mfs",
+            "xsafe-gates-bal-mfs", "xsafe-syn3-dc2-mfs2", "xsafe-fraig-syn3-dc2-gates",
+            "xsafe-synch2-lut4", "xsafe-fraig-syn3-synch2-lut4",
         }
         assert "brent-kung-arith" in local_opt.RTLIL_ARITH_RULES
         assert '--score-mode", default="weighted"' in llm_src, "llm_agent.py must default to --score-mode weighted"
@@ -1103,13 +1104,21 @@ def test_scenarios() -> None:
         assert "xsafe-gates-bal-mfs" in local_opt.XSAFE_LUT_SYN_RECIPES
         assert tuple(local_opt.XSAFE_PASS2_POLISH_RECIPES) == (
             "xsafe-level-aig", "xsafe-dc2-bal-rw", "xsafe-resyn2rs",
-            "xsafe-simple-bal", "xsafe-cmos-dch",
+            "xsafe-simple-bal", "xsafe-cmos-dch", "xsafe-depth-bal-rw",
+            "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-gates-mfs",
+            "xsafe-syn3-dc2-mfs2",
         )
         assert all(r in v10_recipes for r in local_opt.XSAFE_PASS2_POLISH_RECIPES)
+        assert tuple(local_opt.XSAFE_PASS3_POLISH_RECIPES) == (
+            "xsafe-depth-bal-rw", "xsafe-syn3-dc2-mfs2", "xsafe-gates-mfs", "xsafe-dc2-bal-rw",
+        )
+        assert all(r in v10_recipes for r in local_opt.XSAFE_PASS3_POLISH_RECIPES)
         # Broadened anti-hardcoding audit over all optimization/flow agent modules.
         v10_private_tokens = [
             "dividend_save", "dataOut", "dataIn", "stack_mem", "data_out_reg",
             "ready_add", "add_cnt", "end_cnt", "fifo_mac_ctrl", "iter_signed_alu",
+            "start_cnt", "NEG_DIVISOR", "mac_shadow", "neg_b_reg", "abs_b",
+            "divident_abs", "REMAINER", "QUOTIENT",
         ]
         for rel in (
             "agent/local_opt.py", "agent/experience.py", "agent/graph.py",
@@ -1252,6 +1261,202 @@ def test_scenarios() -> None:
         assert "省略冗余注释与多余空行" in refine_tpl
         print("  - prompt guard: explicit-x rule injected only when baseline has x/z; refine prompt compacted")
         print("[PASS] v10 generic upgrades: factor-enable + pipeline-enable-sink + ks2op/Pass2 recipes + 4-state guard")
+
+        # ===== v11 generic upgrades =====
+        print("\n=== [v11] 通用改造单测（bk-and-prefix / zero-sum-detect / prefix-cmp / drop-or-flag / drop-neg-msb / hints）===")
+        assert "zero-sum-detect" in local_opt.RTLIL_ARITH_RULES
+        assert "prefix-cmp-bk" in local_opt.RTLIL_ARITH_RULES
+        assert "cmp-sub-all-bk" in local_opt.RTLIL_ARITH_RULES
+        assert "cmp-sub-all-ks" in local_opt.RTLIL_ARITH_RULES
+        assert rule_names.index("src-drop-or-flag") < rule_names.index("src-drop-neg-msb") < rule_names.index("src-cond-negate")
+        assert callable(local_opt.cross_layer_polish_llm_candidate)
+
+        # 1) brent_kung_and_prefix functional equivalence across widths
+        for w in (1, 4, 8, 13):
+            fake_mod = {"ports": {}, "netnames": {}, "cells": {}}
+            pb_bk = local_opt.PrefixBuilder(fake_mod)
+            in_bits = [pb_bk.new_bit() for _ in range(w)]
+            out_bits = pb_bk.brent_kung_and_prefix(in_bits)
+            assert len(out_bits) == w
+            # Evaluate on a couple of patterns via cell graph simulation
+            cells_bk = fake_mod["cells"]
+            for pat in (0, (1 << w) - 1, (1 << (w // 2)) - 1):
+                vals = {in_bits[i]: (pat >> i) & 1 for i in range(w)}
+                vals["0"] = 0
+                vals["1"] = 1
+                pending = list(cells_bk.values())
+                while pending:
+                    nxt_pending = []
+                    for c in pending:
+                        a = c["connections"]["A"][0]
+                        b = c["connections"]["B"][0]
+                        y = c["connections"]["Y"][0]
+                        if a in vals and b in vals:
+                            vals[y] = vals[a] & vals[b]
+                        else:
+                            nxt_pending.append(c)
+                    assert len(nxt_pending) < len(pending), "cycle in brent_kung_and_prefix"
+                    pending = nxt_pending
+                exp = 1
+                for i in range(w):
+                    exp &= (pat >> i) & 1
+                    assert vals[out_bits[i]] == exp, (w, pat, i, vals[out_bits[i]], exp)
+        print("  - PrefixBuilder.brent_kung_and_prefix: widths 1/4/8/13 exact match")
+
+        # 2) apply_zero_sum_detect synthetic equivalence
+        zsd_src = (
+            "module zsd_probe(input [7:0] a, input [7:0] b, output eq0, output ne0);\n"
+            "  wire [7:0] s = a + b;\n"
+            "  assign eq0 = (s == 8'd0);\n"
+            "  assign ne0 = (s != 8'd0);\n"
+            "endmodule\n"
+        )
+        zdir = os.path.join(td, "v11_zsd_probe")
+        os.makedirs(zdir, exist_ok=True)
+        zbase = os.path.join(zdir, "base.v")
+        open(zbase, "w", encoding="utf-8").write(zsd_src)
+        zcand = local_opt._generate_arith_candidate(zsd_src, zsd_src, "zsd_probe", "zero-sum-detect", os.path.join(zdir, "gen"))
+        assert zcand, "zero-sum-detect produced no candidate"
+        zcand_path = os.path.join(zdir, "cand.v")
+        open(zcand_path, "w", encoding="utf-8").write(zcand)
+        zeq = eda.check_equivalence(
+            gold_rtl=zbase, opt_rtl=zcand_path, top="zsd_probe",
+            equiv_dir=os.path.join(zdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert zeq["status"] == "PASS", f"zero-sum-detect equiv failed: {zeq}"
+        print(f"  - zero-sum-detect: {zeq['status']} ({zeq['evidence']})")
+
+        # 3) apply_prefix_cmp synthetic equivalence
+        pcmp_src = (
+            "module pcmp_probe(input [15:0] a, input [15:0] b, output gt, output lt, output ge, output le);\n"
+            "  assign gt = (a > b); assign lt = (a < b); assign ge = (a >= b); assign le = (a <= b);\n"
+            "endmodule\n"
+        )
+        pdir11 = os.path.join(td, "v11_pcmp_probe")
+        os.makedirs(pdir11, exist_ok=True)
+        pbase11 = os.path.join(pdir11, "base.v")
+        open(pbase11, "w", encoding="utf-8").write(pcmp_src)
+        for pmode in ("prefix-cmp-bk", "prefix-cmp-ks"):
+            pcand = local_opt._generate_arith_candidate(pcmp_src, pcmp_src, "pcmp_probe", pmode, os.path.join(pdir11, f"gen_{pmode}"))
+            assert pcand, f"{pmode} produced no candidate"
+            pcand_p = os.path.join(pdir11, f"cand_{pmode}.v")
+            open(pcand_p, "w", encoding="utf-8").write(pcand)
+            peq = eda.check_equivalence(
+                gold_rtl=pbase11, opt_rtl=pcand_p, top="pcmp_probe",
+                equiv_dir=os.path.join(pdir11, f"eq_{pmode}"), tb_file="",
+                equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+                enable_formal=True, formal_timeout=10,
+            )
+            assert peq["status"] == "PASS", f"{pmode} equiv failed: {peq}"
+        print("  - prefix-cmp-bk / prefix-cmp-ks: PASS")
+
+        # 4) compact conditional_negate_chain equivalence
+        cn_src = (
+            "module cn_probe(input s, input [7:0] x, output [7:0] y);\n"
+            "  assign y = s ? ~x + 1'b1 : x;\n"
+            "endmodule\n"
+        )
+        cn_out = local_opt.conditional_negate_chain(cn_src, "cn_probe")
+        assert "_opt_orp_y" in cn_out and "generate" not in cn_out, cn_out
+        cndir = os.path.join(td, "v11_cn_probe")
+        os.makedirs(cndir, exist_ok=True)
+        cn_base, cn_cand = os.path.join(cndir, "base.v"), os.path.join(cndir, "cand.v")
+        open(cn_base, "w", encoding="utf-8").write(cn_src)
+        open(cn_cand, "w", encoding="utf-8").write(cn_out)
+        cneq = eda.check_equivalence(
+            gold_rtl=cn_base, opt_rtl=cn_cand, top="cn_probe",
+            equiv_dir=os.path.join(cndir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert cneq["status"] == "PASS", f"conditional_negate_chain equiv failed: {cneq}"
+        print(f"  - src-cond-negate (compact OR-prefix): {cneq['status']} ({cneq['evidence']})")
+
+        # 5) drop_redundant_or_flag + drop_neg_sign_ext_msb synthetic equivalence
+        ff_src = (
+            "module ff_prune_probe(input clk, input rst, input go, input sgn, input [7:0] d, output [8:0] q, output busy_o);\n"
+            "  reg [3:0] iter_c;\n"
+            "  reg run_f;\n"
+            "  reg [8:0] neg_w;\n"
+            "  always @(posedge clk) begin\n"
+            "    if (rst) begin\n"
+            "      iter_c <= 0;\n"
+            "      run_f <= 1'b0;\n"
+            "      neg_w <= 0;\n"
+            "    end else if (~run_f & go) begin\n"
+            "      iter_c <= 1;\n"
+            "      run_f <= 1'b1;\n"
+            "      neg_w <= (sgn & d[7]) ? {1'b1, d} : ~{1'b0, d} + 1'b1;\n"
+            "    end else if (run_f) begin\n"
+            "      if (iter_c[3]) begin\n"
+            "        iter_c <= 0;\n"
+            "        run_f <= 1'b0;\n"
+            "      end else begin\n"
+            "        iter_c <= iter_c + 1;\n"
+            "      end\n"
+            "    end\n"
+            "  end\n"
+            "  assign q = neg_w;\n"
+            "  assign busy_o = run_f;\n"
+            "endmodule\n"
+        )
+        ff_mid = local_opt.drop_redundant_or_flag(ff_src, "ff_prune_probe")
+        assert "wire run_f = |iter_c;" in ff_mid, ff_mid
+        ff_out = local_opt.drop_neg_sign_ext_msb(ff_mid, "ff_prune_probe")
+        assert "_opt_lo_neg_w" in ff_out and "{|_opt_lo_neg_w, _opt_lo_neg_w}" in ff_out, ff_out
+        ffdir = os.path.join(td, "v11_ff_probe")
+        os.makedirs(ffdir, exist_ok=True)
+        ff_base, ff_cand = os.path.join(ffdir, "base.v"), os.path.join(ffdir, "cand.v")
+        open(ff_base, "w", encoding="utf-8").write(ff_src)
+        open(ff_cand, "w", encoding="utf-8").write(ff_out)
+        ffeq = eda.check_equivalence(
+            gold_rtl=ff_base, opt_rtl=ff_cand, top="ff_prune_probe",
+            equiv_dir=os.path.join(ffdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="seq",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert ffeq["status"] == "PASS", f"ff prune equiv failed: {ffeq}"
+        print(f"  - src-drop-or-flag + src-drop-neg-msb: {ffeq['status']} ({ffeq['evidence']})")
+
+        # 6) structural hints & dead-register warning in weighted full_sta prompts
+        h_src = (
+            "module h_probe(input clk, input rst, input go, input s, input [7:0] a, input [7:0] b, output [7:0] y);\n"
+            "  reg [3:0] iter_c;\n"
+            "  reg run_f;\n"
+            "  reg [7:0] sh;\n"
+            "  always @(posedge clk) begin\n"
+            "    if (rst) begin iter_c <= 0; run_f <= 1'b0; sh <= 8'd0; end\n"
+            "    else if (!run_f && go) begin iter_c <= 1; run_f <= 1'b1; sh <= a; end\n"
+            "    else if (run_f) begin\n"
+            "      if (iter_c[3]) begin iter_c <= 0; run_f <= 1'b0; end\n"
+            "      else begin iter_c <= iter_c + 1; sh <= {sh[6:0], 1'b0}; end\n"
+            "    end\n"
+            "  end\n"
+            "  wire [7:0] n0 = s ? ~a + 1'b1 : a;\n"
+            "  wire [7:0] n1 = s ? ~b + 1'b1 : b;\n"
+            "  assign y = n0 ^ n1 ^ sh;\n"
+            "endmodule\n"
+        )
+        cls_h = classifier.classify_circuit(
+            rtl_source=h_src, circuit_type="seq", top_cells=[], total_area=200.0, depth=20, ltp_steps=[]
+        )
+        assert "iter_multi_twos_comp" in cls_h.get("structural_hints", []), cls_h
+        h_prompt = prompts.build_init_prompt({
+            "eval_mode": "full_sta",
+            "score_mode": "weighted",
+            "circuit_type": "seq",
+            "archetype_summary": "方向 E",
+            "archetype_tags": ["E"],
+            "structural_hints": cls_h["structural_hints"],
+            "base_summary": "delay_ps: 500.00 ps",
+            "baseline_rtl": h_src,
+            "strategy": "langgraph_sta",
+        })
+        assert "禁止把轮次浪费在仅删除死寄存器上" in h_prompt, h_prompt
+        print("  - structural_hints & dead-reg anti-waste prompt guidance: PASS")
+        print("[PASS] v11 generic upgrades: ALL PASSED!")
 
     print("\n========================================================")
     print("全部 11 项 LangGraph 闭环验收测试通过（0 Token 消耗）！")
