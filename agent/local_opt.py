@@ -1838,6 +1838,7 @@ RTLIL_ARITH_RULES = [
     "carry-fuse-bk",
     "sklansky-arith",
     "kogge-stone-arith",
+    "brent-kung-arith",
     "cmp-sub-drop-sweep",
 ]
 
@@ -1884,12 +1885,36 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         "xsafe-synch2",
         'techmap\nopt -fast\nabc -g aig -script "+strash; &get -n; &synch2; &put; balance"\nopt_clean',
     ),
+    # Generic ABC9 & 4-LUT mfs2 synergy recipes (balanced LUT4, &syn3 delay+area, &fraig+&syn3+LUT4)
+    (
+        "xsafe-bal-lut4",
+        'techmap\nopt -fast\nabc -lut 4 -script "+strash; balance; rewrite -l; refactor -l; balance; if -K 4; mfs2"\nopt_clean',
+    ),
+    (
+        "xsafe-syn3-lut4",
+        'techmap\nopt -fast\nabc -lut 4 -script "+strash; &get -n; &syn3; &put; if -K 4; mfs2"\nopt_clean',
+    ),
+    (
+        "xsafe-fraig-syn3-lut4",
+        'techmap\nopt -fast\nabc -lut 4 -script "+strash; &get -n; &fraig -x; &syn3; &dc2; &put; if -K 4; mfs2"\nopt_clean',
+    ),
+    (
+        "xsafe-syn3-dc2",
+        'techmap\nopt -fast\nabc -g aig -script "+strash; &get -n; &syn3; &dc2; &put; balance"\nopt_clean',
+    ),
 ]
 
 XSAFE_STA_AWARE_RECIPES: tuple[str, ...] = (
     "xsafe-cmos-dch",
     "xsafe-gates-mfs",
     "xsafe-synch2",
+)
+
+XSAFE_LUT_SYN_RECIPES: tuple[str, ...] = (
+    "xsafe-bal-lut4",
+    "xsafe-syn3-lut4",
+    "xsafe-fraig-syn3-lut4",
+    "xsafe-syn3-dc2",
 )
 
 # Expensive optional recipes (kept out of the default list: zero wins and very
@@ -2001,10 +2026,10 @@ def _local_workers() -> int:
     raw = os.environ.get("OPTI_LOCAL_WORKERS", "").strip()
     if raw:
         try:
-            return max(1, min(8, int(raw)))
+            return max(1, min(12, int(raw)))
         except ValueError:
             pass
-    return max(1, min(4, os.cpu_count() or 1))
+    return max(1, min(8, os.cpu_count() or 1))
 
 
 def _generate_arith_candidate(
@@ -2422,6 +2447,22 @@ def _record_non_winning_sinks(
     near_sink: list[dict[str, Any]] | None,
     timing_sink: list[dict[str, Any]] | None,
 ) -> None:
+    cand_fp = (
+        round(float(prof["area"]), 3),
+        round(float(prof["delay_ps"]), 2) if prof.get("delay_ps") is not None else -1.0,
+        int(prof["depth"]),
+    )
+
+    def _same_seed(existing: dict[str, Any], key: str) -> bool:
+        if _local_seed_key(existing["rtl"]) == key:
+            return True
+        ex_fp = (
+            round(float(existing["area"]), 3),
+            round(float(existing["delay_ps"]), 2) if existing.get("delay_ps") is not None else -1.0,
+            int(existing["depth"]),
+        )
+        return ex_fp == cand_fp
+
     if (
         near_sink is not None
         and base_area is not None
@@ -2431,7 +2472,7 @@ def _record_non_winning_sinks(
         )
     ):
         nkey = _local_seed_key(cand_rtl)
-        if not any(_local_seed_key(s["rtl"]) == nkey for s in near_sink):
+        if not any(_same_seed(s, nkey) for s in near_sink):
             near_sink.append({
                 "rtl": cand_rtl,
                 "area": float(prof["area"]),
@@ -2439,8 +2480,8 @@ def _record_non_winning_sinks(
                 "delay_ps": prof.get("delay_ps"),
                 "label": label,
             })
-            near_sink.sort(key=lambda s: (s["area"], s["label"]))
-            del near_sink[2:]
+            near_sink.sort(key=lambda s: (s["area"], float(s.get("delay_ps") or 0.0), s["label"]))
+            del near_sink[4:]
     if (
         timing_sink is not None
         and eval_mode == "full_sta"
@@ -2451,7 +2492,7 @@ def _record_non_winning_sinks(
         and float(prof["area"]) <= float(base_area) * 1.06
     ):
         tkey = _local_seed_key(cand_rtl)
-        if not any(_local_seed_key(s["rtl"]) == tkey for s in timing_sink):
+        if not any(_same_seed(s, tkey) for s in timing_sink):
             timing_sink.append({
                 "rtl": cand_rtl,
                 "area": float(prof["area"]),
@@ -2459,8 +2500,8 @@ def _record_non_winning_sinks(
                 "delay_ps": prof.get("delay_ps"),
                 "label": label,
             })
-            timing_sink.sort(key=lambda s: (s["area"], s["label"]))
-            del timing_sink[2:]
+            timing_sink.sort(key=lambda s: (float(s.get("delay_ps") or 1e9), s["area"], s["label"]))
+            del timing_sink[4:]
 
 
 def _prescreen_candidate(
@@ -2855,11 +2896,62 @@ def run_local_cross_layer(
     if local_mode in ("rtlil", "full"):
         # Phase 2 & 3: Word-level RTLIL arithmetic transforms
         cmp_sub_seed: str | None = None
-        prefix_arith_seed: str | None = None
+        prefix_arith_done = False
+        prefix_modes = ("sklansky-arith", "kogge-stone-arith", "brent-kung-arith")
         for mode in RTLIL_ARITH_RULES:
             if mode == "cmp-sub-drop-sweep" and "no_drop_sweep" in ablation:
                 continue
             if mode == "preadd-retime" and "no_preadd" in ablation:
+                continue
+            if mode in prefix_modes:
+                if prefix_arith_done:
+                    continue
+                prefix_arith_done = True
+                # Evaluate all sibling prefix trees (Sklansky / Kogge-Stone / Brent-Kung)
+                # in parallel from the same pre-prefix snapshot, then commit deterministically.
+                prefix_snap = best["rtl"]
+                active_pmodes = [m for m in RTLIL_ARITH_RULES if m in prefix_modes]
+                add_base_seed = (
+                    score_mode == "weighted"
+                    and _local_seed_key(prefix_snap) != _local_seed_key(baseline_rtl)
+                    and "preadd-retime" not in best["win_labels"]
+                )
+                snap_doc = _get_cached_elab(prefix_snap, opts=None)
+                base_doc = _get_cached_elab(baseline_rtl, opts=None) if add_base_seed else None
+                ptasks: list[tuple[int, str, str, str, dict[str, Any]]] = []
+                p_idx = 0
+                for pm in active_pmodes:
+                    if snap_doc:
+                        ptasks.append((p_idx, pm, pm, prefix_snap, snap_doc))
+                        p_idx += 1
+                    if add_base_seed and base_doc:
+                        ptasks.append((p_idx, pm, f"{pm}__base", baseline_rtl, base_doc))
+                        p_idx += 1
+
+                def _run_prefix_item(arg: tuple[int, str, str, str, dict[str, Any]]):
+                    idx, pm, rlabel, rseed, rdoc = arg
+                    with tempfile.TemporaryDirectory(prefix=f"rtlil_{rlabel}_") as td:
+                        pcand = _generate_arith_candidate(
+                            rseed, baseline_rtl, top, pm, td, pre_elab_doc=rdoc
+                        )
+                    if not pcand:
+                        return None
+                    ps = _prescreen_candidate(
+                        pcand, rlabel, top, work_dir, eda_timeout, eval_mode, constr_path
+                    )
+                    return (idx, rlabel, pcand, ps)
+
+                if workers > 1 and len(ptasks) > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(ptasks))) as pool:
+                        raw_p = list(pool.map(_run_prefix_item, ptasks))
+                else:
+                    raw_p = [_run_prefix_item(t) for t in ptasks]
+                pbatch = [it for it in raw_p if it is not None]
+                if pbatch:
+                    _commit_prescreened_batch(
+                        pbatch, "local_rtlil",
+                        near_sink=local_near_seeds, timing_sink=local_timing_seeds,
+                    )
                 continue
             if mode == "cmp-sub-drop-sweep":
                 # Deterministic coverage sweep: prefix every matched pair except
@@ -2907,33 +2999,18 @@ def run_local_cross_layer(
                 mode in ("hybrid-cmp-sub", "cmp-sub-all-sklansky")
                 or mode.startswith(_CMP_SUB_MODE_PREFIXES)
             )
-            is_prefix_arith = mode in ("sklansky-arith", "kogge-stone-arith", "brent-kung-arith")
             if is_cmp_sub_mode:
                 # Every compare/subtract fusion variant derives from the same
                 # pre-fusion snapshot so the deterministic portfolio is fair.
                 if cmp_sub_seed is None:
                     cmp_sub_seed = best["rtl"]
                 seed_for_mode = cmp_sub_seed
-            elif is_prefix_arith:
-                # Sibling prefix trees (Sklansky / Kogge-Stone) derive from the
-                # same word-level snapshot so an earlier winner does not erase
-                # $add/$sub cells before its sibling tree runs.
-                if prefix_arith_seed is None:
-                    prefix_arith_seed = best["rtl"]
-                seed_for_mode = prefix_arith_seed
             elab_opts = (
                 "opt -full"
                 if mode == "addsub-mux-share" and not _has_explicit_xz(seed_for_mode)
                 else None
             )
             seed_candidates: list[tuple[str, str]] = [(mode, seed_for_mode)]
-            if (
-                is_prefix_arith
-                and score_mode == "weighted"
-                and _local_seed_key(seed_for_mode) != _local_seed_key(baseline_rtl)
-                and "preadd-retime" not in best["win_labels"]
-            ):
-                seed_candidates.append((f"{mode}__base", baseline_rtl))
             for run_label, run_seed in seed_candidates:
                 cached_doc = _get_cached_elab(run_seed, opts=elab_opts)
                 if not cached_doc:
@@ -3045,7 +3122,8 @@ def run_local_cross_layer(
             if kind == "near":
                 if score_mode == "weighted":
                     near_allowed = set(XSAFE_NEAR_SEED_RECIPES) | {
-                        "xsafe-abc-D1", "xsafe-simple-bal", "xsafe-gates-mfs", "xsafe-cmos-dch"
+                        "xsafe-abc-D1", "xsafe-simple-bal", "xsafe-gates-mfs", "xsafe-cmos-dch",
+                        "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
                     }
                     seed_recipes = [r for r in recipes if r[0] in near_allowed]
                 else:
@@ -3205,6 +3283,10 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
             ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
             ("xsafe-synch2", recipe_map["xsafe-synch2"]),
+            ("xsafe-bal-lut4", recipe_map["xsafe-bal-lut4"]),
+            ("xsafe-syn3-lut4", recipe_map["xsafe-syn3-lut4"]),
+            ("xsafe-fraig-syn3-lut4", recipe_map["xsafe-fraig-syn3-lut4"]),
+            ("xsafe-syn3-dc2", recipe_map["xsafe-syn3-dc2"]),
             ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
             ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
             ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
@@ -3348,6 +3430,10 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
             ("xsafe-simple-bal", recipe_map["xsafe-simple-bal"]),
             ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
             ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
+            ("xsafe-bal-lut4", recipe_map["xsafe-bal-lut4"]),
+            ("xsafe-syn3-lut4", recipe_map["xsafe-syn3-lut4"]),
+            ("xsafe-fraig-syn3-lut4", recipe_map["xsafe-fraig-syn3-lut4"]),
+            ("xsafe-syn3-dc2", recipe_map["xsafe-syn3-dc2"]),
         ])
     best_result: dict[str, Any] | None = None
     with tempfile.TemporaryDirectory(prefix="polish_prep_") as prep_dir:

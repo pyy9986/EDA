@@ -95,17 +95,29 @@ Agent 会自动执行：
 
 ---
 
-## 主流程评测口径：完整 Yosys 面积 + ABC Liberty STA（全项目统一默认）
+## 最新 v9 终版：full_sta + 加权得分 + ABC9/4-LUT 协同与全量 LLM（当前 `main` 默认）
 
-项目全部主入口（`run_agent.py`、`llm_agent.py`、`run_demo.py`）现已统一默认使用完整 Yosys 面积（含 `synth -flatten` / `memory` / `dfflibmap` 寄存器）与 ABC Liberty 静态时序延时（`ps`，`set_driving_cell INV_X1`、`set_load 10` fF、`WireLoad = "none"`）进行评估与护栏判定；详见 `plan/full_sta_spec.md`。
+项目全部主入口（`run_agent.py`、`llm_agent.py`、`run_demo.py`、`scripts/run_v9_final.py`）现已统一默认使用**完整 Yosys 面积**（含 `synth -flatten` / `memory` / `dfflibmap` 寄存器）与 **ABC Liberty 静态时序延时**（`ps`，`set_driving_cell INV_X1`、`set_load 10` fF、`WireLoad = "none"`），采用对齐课程公式（$S_{opt} = 0.5\cdot S_{area} + 0.3\cdot S_{delay} + 0.1\cdot S_{token} + 0.1\cdot S_{runtime}$）的加权得分判定模式与 **10/10 全用例必调 LLM 闭环**：
 
-- 新口径台账统一写入独立文件 **`experiments/results_sta.csv`**（历史简化口径台账 `experiments/results.csv` 230 行只读冻结，严禁混拼）；
-- 默认 `--eval-mode full_sta`、`--strategy langgraph_sta`、`--exp-tag sta_main`；如需复现历史简化口径，可显式传 `--eval-mode demo`；
-- 接受红线：`equiv == PASS && opt_area < base_area && opt_delay_ps <= base_delay_ps`。
+- **核心特性**：`--eval-mode full_sta`、`--score-mode weighted`（按 $W = 0.5\times(-\Delta A\%) + 0.3\times(-\Delta D\%)$ 综合判优，单项 `±15%` 护栏；可传 `--score-mode strict` 切回严格红线）、并行三前缀族（Sklansky / Kogge-Stone / Brent-Kung）、4 套 ABC9 + 4-LUT `mfs2` 协同配方、8 线程确定性并行预筛、`--ares-skip-llm` 默认关闭（确保全用例真实调用 LLM，配合加权 R1 早停与双向 Mini Cross-Layer Rescue 控制成本）；
+- **v9 终版实测结果**（独立台账 [`experiments/results_sta_v9_final.csv`](experiments/results_sta_v9_final.csv)，终版报告 [`docs/reports/大作业最终方案报告_v9.md`](docs/reports/大作业最终方案报告_v9.md)）：
+  - **公开 8 例**：**8/8（100%）接受且 8/8 延时全部净降**，平均完整面积 **-5.96%**（寄存器净降 **483.322 µm²**），平均 ABC 静态延时 **-21.01%**，平均加权分 **$W = +9.28$**（组合 `+10.14` / 时序 `+8.43`），9 次 LLM 调用 / **29,071 Token**（较 v8 降 15.5%）/ **291.54 s**；
+  - **自建盲测 2 例**（无预置 TB，`--equiv-tb auto`，非官方 hidden）：**2/2 接受**，平均面积 **-4.83%**、平均延时 **-10.47%**（$W = +5.56$，较 v8 再涨 +8.8%），3 次 LLM 调用 / **11,834 Token** / **101.05 s**；
+  - **全量 10 例**：**10/10 接受且 10/10 全量调用 LLM、10/10 延时全部净降**，平均面积 **-5.73%**、平均延时 **-18.90%**、平均加权分 **$W = +8.54$**（较旧版提升 +79.9%、较 v8 提升 +22.0%），总 Token **40,905**（较旧版降 11.4%、较 v8 降 5.6%）、总耗时 **392.59 s**（较旧版提速 1.36×）。
+- **冻结隔离原则**：历史台账 `experiments/results.csv`（demo 口径）、`experiments/results_sta.csv`（旧版 `full_sta`）、`experiments/results_sta_v7_final.csv`、`experiments/results_sta_v8_final.csv` 及对应历史报告全部只读冻结，严禁混拼。
 
 ```powershell
-# 0-Token 标准完整 STA 本地验证（不调用真实模型，写入 experiments/results_sta.csv）
-python run_agent.py --all-cases --max-rounds 0 --local-mode full --eval-mode full_sta --exp-tag local_sta_pub
+# 1. v9 终版全量 10 例一键验收（默认 full_sta + score-mode=weighted + 10/10 全量调 LLM，支持 --resume）
+python scripts/run_v9_final.py --model deepseek-flash
+
+# 2. v9 台账只读复算汇总（0 API）
+python scripts/run_v9_final.py --summary-only
+
+# 3. 单用例运行示例（支持 --score-mode weighted / strict 与可选 --ares-skip-llm）
+python run_agent.py --baseline case/case4/rtl.v --model deepseek-flash --score-mode weighted --no-csv --exp-tag demo_case4
+
+# 4. 0-Token 回归与冻结校验（不消耗 API）
+python scripts/test_agent_mock.py; python scripts/test_equiv_v3.py; python scripts/verify_v6_core_report.py
 ```
 
 ## v6_core 历史基线流水线（`--eval-mode demo` 只读归档）

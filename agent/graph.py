@@ -333,6 +333,21 @@ def _should_trigger_portfolio(state: OptState) -> bool:
     base_area = float(state.get("base_area", 0.0))
     best_area = float(state.get("best_area", base_area))
     local_gain = (base_area - best_area) / base_area if base_area > 0 else 0.0
+    if (
+        str(state.get("score_mode", "strict") or "strict") == "weighted"
+        and str(state.get("eval_mode", "demo") or "demo") == "full_sta"
+        and state.get("base_delay_ps") is not None
+        and state.get("best_delay_ps") is not None
+        and base_area > 0
+    ):
+        w_local = eda.ppa_weighted_score(
+            best_area,
+            float(state["best_delay_ps"]),
+            base_area,
+            float(state["base_delay_ps"]),
+            eval_mode="full_sta",
+        )
+        local_gain = max(local_gain, w_local)
     tags = set(state.get("archetype_tags") or [])
     light_arith = (
         state.get("circuit_type") == "comb"
@@ -1748,7 +1763,10 @@ def evaluate_node(
                             near_best_crit_path = ""
                             near_best_ltp_steps = []
                             if eval_mode == "full_sta" and best_delay_ps is not None and base_delay_ps is not None:
-                                timing_msg = f"delay={float(best_delay_ps):.2f}<={float(base_delay_ps):.2f}ps, ltp={best_depth}"
+                                if score_mode == "weighted":
+                                    timing_msg = f"delay={float(best_delay_ps):.2f}ps (base {float(base_delay_ps):.2f}ps), ltp={best_depth}"
+                                else:
+                                    timing_msg = f"delay={float(best_delay_ps):.2f}<={float(base_delay_ps):.2f}ps, ltp={best_depth}"
                             else:
                                 timing_msg = f"ltp={best_depth}<={base_depth}"
                             note = (
@@ -1860,10 +1878,21 @@ def evaluate_node(
         base_delay_gain = (float(base_delay_ps) - float(best_delay_ps)) / float(base_delay_ps)
     else:
         base_delay_gain = (base_depth - best_depth) / base_depth if base_depth > 0 else 0.0
+    local_weighted = (
+        eda.ppa_weighted_score(
+            best_area,
+            float(best_delay_ps) if best_delay_ps is not None else float(best_depth),
+            base_area,
+            float(base_delay_ps) if base_delay_ps is not None else float(base_depth),
+            eval_mode=eval_mode,
+        )
+        if score_mode == "weighted" and base_area > 0
+        else 0.0
+    )
     local_significant = (
         best_round == 0
         and accepted
-        and (base_area_gain >= 0.015 or base_delay_gain >= 0.10)
+        and (base_area_gain >= 0.015 or base_delay_gain >= 0.10 or local_weighted >= 0.02)
     )
     r1_benign = (
         not made_new_best

@@ -957,6 +957,11 @@ def test_scenarios() -> None:
         # Step-2 regression checks: generalized preadd-retime (sync-reset + enable + commutative cin+inner)
         # and full_sta-aware ABC recipes + ablation hook.
         assert set(local_opt.XSAFE_STA_AWARE_RECIPES) == {"xsafe-cmos-dch", "xsafe-gates-mfs", "xsafe-synch2"}
+        assert set(local_opt.XSAFE_LUT_SYN_RECIPES) == {
+            "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
+        }
+        assert "brent-kung-arith" in local_opt.RTLIL_ARITH_RULES
+        assert '--score-mode", default="weighted"' in llm_src, "llm_agent.py must default to --score-mode weighted"
         prev_abl = os.environ.get("OPTI_LOCAL_ABLATION")
         try:
             os.environ["OPTI_LOCAL_ABLATION"] = "no_sta_recipes"
@@ -1071,6 +1076,12 @@ def test_scenarios() -> None:
             eval_mode="full_sta", cand_delay_ps=600.0, best_delay_ps=500.0, base_delay_ps=500.0,
             score_mode="weighted",
         )[0] is False  # +20% delay exceeds +15% weighted rail
+        assert graph._should_trigger_portfolio({
+            "enable_portfolio": True, "portfolio_used": False, "action_mode": "init",
+            "max_total_tokens": 30000, "total_tokens": 0, "circuit_type": "comb",
+            "archetype_tags": ["C"], "eval_mode": "full_sta", "score_mode": "weighted",
+            "base_area": 500.0, "best_area": 520.0, "base_delay_ps": 1000.0, "best_delay_ps": 700.0,
+        }) is False  # weighted gain +7.0% already strong -> skip 2-branch portfolio
         print("[PASS] full_sta_pipeline: 综合/分类/护栏/Prompt/独立台账/Step1-3回归全部通过！")
 
     print("\n========================================================")

@@ -202,15 +202,14 @@ def _full_sta_note(weighted: bool = False) -> str:
     if _compact_prompt_enabled():
         if weighted:
             return (
-                "### 完整面积与 ABC Liberty STA 提示（full_sta 加权模式）\n"
-                "- 完整面积含 `dfflibmap` 寄存器；目标为最大化 `0.5×面积降幅% + 0.3×delay_ps降幅%`（单项不超基线 +15%，`ltp` 仅参考）。\n"
-                "- 优先挖掘高性价比结构重构：并行前缀/进位树解耦迟到信号、流水线重定时/预加前移、共享比较与减法、旧状态单次译码与高扇出/慢复合门拆分；综合已 `synth -flatten`，勿靠子模块层级控映射。"
+                "### full_sta 加权要点\n"
+                "- 优先结构重构：去死寄存器/合并公共使能、并行前缀解耦迟到信号、预加前移、共享比较与减法、旧状态单次译码与慢门/高扇出拆分；`synth -flatten` 已展平层级。"
             )
         return (
             "### 完整面积与 ABC Liberty STA 约束（full_sta）\n"
             "- 完整面积含 `dfflibmap` 寄存器；时序硬红线为 `delay_ps <= 基线`（`ltp` 仅参考）。\n"
             "- 避免堆叠 `OAI33_X1`/`AOI222_X1`/`FA`/`HA` 慢复合门、高扇出、单器加减融合、减法借位代比较或操作数门控入进位链；"
-            "不盲目删寄存器（除非能证明逐拍等价且 `delay_ps <= 基线`，如等深度延迟链预加前移）。综合已 `synth -flatten`，勿靠子模块层级控映射。"
+            "不盲目删寄存器（除非逐拍等价且 `delay_ps <= 基线`）。`synth -flatten` 已展平层级。"
         )
     return (
         "### 完整面积与 ABC Liberty STA 专项约束（full_sta 原生口径）\n"
@@ -288,11 +287,11 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
 
     tags = state.get("archetype_tags") or []
     sections = [base_hints]
-    for tag in tags[:2]:
+    for tag in tags[:1 if _compact_prompt_enabled() else 2]:
         card = TACTICAL_CARDS.get(tag)
         if card:
             if _compact_prompt_enabled():
-                # Keep the constructive rewriting lines and trim repeated negative stats
+                # Keep all constructive rewriting bullets and trim repeated negative stats
                 card_lines = [
                     ln for ln in card["card"].splitlines()
                     if not any(k in ln for k in ("历史 24/24", "29/29 个候选", "4/4 全部", "历史同类改写"))
@@ -467,11 +466,9 @@ def _timing_guardrail_text(state: dict[str, Any]) -> str:
     if _is_full_sta(state):
         if _is_weighted_score(state):
             return (
-                "**综合得分目标（full_sta 加权模式）**：严格对齐评测公式 `S_opt = 0.5*S_area + 0.3*S_delay + ...`，"
-                "核心目标是**最大化综合加权收益 `0.5 × 完整面积降幅% + 0.3 × ABC静态延时(delay_ps)降幅%`**"
-                "（其中完整面积含 `dfflibmap` 寄存器，`delay_ps` 约束为 `INV_X1 / 10 fF / WireLoad=none`，`ltp` 仅作参考）。\n"
-                "- **双赢优先，允许高性价比权衡**：同时降低面积与 `delay_ps` 最佳；若某架构改写能换取大幅延时或面积突破"
-                "（例如用 2%~8% 面积换 20%~50% 延时下降，或用 1%~5% 延时换 8%~15% 面积下降），只要加权总分显著高于当前最优且单项不超基线 +15% 均可接受。"
+                "**综合得分目标（full_sta 加权模式）**：最大化 `0.5×完整面积降幅% + 0.3×delay_ps降幅%`"
+                "（含 `dfflibmap` 寄存器面积；`delay_ps` 约束 `INV_X1 / 10 fF / WireLoad=none`；`ltp` 仅参考；单项不超基线 +15%）。"
+                "双赢最佳，也接受高性价比权衡（如少量面积/延时换另一维大幅收益）。"
             )
         return (
             "**时序硬红线（full_sta）**：综合后 ABC Liberty 静态时序 `delay_ps` **严禁大于基线**"

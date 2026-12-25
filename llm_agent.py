@@ -353,6 +353,7 @@ def run_v4e_pipeline(args) -> None:
 
     case_name = os.path.basename(os.path.dirname(baseline_path)) or args.top or "design"
     eval_mode = getattr(args, "eval_mode", "full_sta") or "full_sta"
+    score_mode = getattr(args, "score_mode", "weighted") or "weighted"
     constr_path = os.path.abspath(args.constr) if getattr(args, "constr", "") else ""
     init_state = {
         "case_name": case_name,
@@ -381,16 +382,18 @@ def run_v4e_pipeline(args) -> None:
         "enable_formal": True,
         "formal_timeout": 12,
         "local_mode": args.local_mode,
+        "ares_skip_llm": bool(getattr(args, "ares_skip_llm", False)),
         "experience_db": exp_db,
         "skill_mode": skill_mode,
         "record_csv": False,
         "eval_mode": eval_mode,
+        "score_mode": score_mode,
         "constr_path": constr_path,
         "start_time": time.time(),
     }
 
     log(
-        f"启动主流程优化引擎 (eval_mode={eval_mode}, "
+        f"启动主流程优化引擎 (eval_mode={eval_mode}, score_mode={score_mode}, "
         f"local_mode={args.local_mode}, max_rounds={args.max_rounds}, max_repairs={args.max_repairs}, "
         f"equiv_tb={equiv_tb_mode}, skills={'on' if exp_db else 'off'}) ..."
     )
@@ -457,6 +460,10 @@ def main():
                     help="技能库注入模式（对齐主流程默认 off；可选 always / on_stall）")
     ap.add_argument("--eval-mode", default="full_sta", choices=["full_sta", "demo"],
                     help="综合与评估口径：full_sta=完整面积+ABC Liberty STA(默认) / demo=历史简化口径")
+    ap.add_argument("--score-mode", default="weighted", choices=["strict", "weighted"],
+                    help="候选接受判定规则：weighted=按 0.5*面积降幅+0.3*延时降幅 综合分高即接受(默认) / strict=硬红线")
+    ap.add_argument("--ares-skip-llm", action="store_true", default=False,
+                    help="可选开启 ARES 0-Token 饱和门控（默认关闭，确保每个算例均执行完整 LLM 闭环）")
     ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径")
     ap.add_argument("--equiv-tb", default="", help="等价验证激励模式（默认读 EQUIV_TB 或 file）")
     ap.add_argument("--mock", default="", help="零成本 Mock 测试模式")
