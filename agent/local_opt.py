@@ -311,6 +311,33 @@ def natural_counter_wrap(source: str, top: str) -> str:
     return pattern.sub(r"\2", code)
 
 
+def factor_common_enable(source: str, top: str) -> str:
+    """Factor shared clock-enable branches into one enable with a result mux.
+
+    Generic rewrite for any sequential block of the form
+        else if (en && cond) r <= a;
+        else if (en)         r <= b;
+    which becomes
+        else if (en) r <= cond ? a : b;
+    """
+    del top
+    code = _strip_comments(source)
+    pat = re.compile(
+        rf"else\s+if\s*\(\s*({IDENT})\s*&&\s*([^()]+?)\s*\)"
+        rf"\s*begin\s*({IDENT})\s*<=\s*([^;]+?)\s*;\s*end\s+else\s+if\s*"
+        rf"\(\s*\1\s*\)\s*begin\s*\3\s*<=\s*([^;]+?)\s*;\s*end",
+        re.S,
+    )
+    return pat.sub(
+        lambda m: (
+            f"else if ({m[1]}) begin\n"
+            f"    {m[3]} <= ({m[2].strip()}) ? ({m[4].strip()}) : ({m[5].strip()});\n"
+            f"end"
+        ),
+        code,
+    )
+
+
 def gate_accumulator_input(source: str, top: str) -> str:
     """Replace accumulator load MUX `if (en && cnt==0) acc<=d; else if (en) acc<=acc+d;` with operand gating."""
     del top
@@ -413,6 +440,7 @@ SOURCE_RULES = [
     ("src-const-mux-spec", specialize_const_mux_submod),
     ("src-cond-negate", conditional_negate_chain),
     ("src-counter-wrap", natural_counter_wrap),
+    ("src-factor-enable", factor_common_enable),
     ("src-gate-acc", gate_accumulator_input),
     ("src-shrink-1bit-reg", shrink_single_bit_wide_regs),
     ("src-merge-case-arms", merge_opposite_case_arms),
@@ -1395,6 +1423,330 @@ def apply_pipeline_preadd_retiming(doc: dict[str, Any], top: str) -> bool:
     return changed
 
 
+_SINK_PLAIN_TYPES = ("$dff", "$adff", "$sdff")
+_SINK_ENABLED_TYPES = ("$dffe", "$adffe", "$sdffe")
+_SINK_PLAIN_TO_ENABLED = {"$dff": "$dffe", "$adff": "$adffe", "$sdff": "$sdffe"}
+_SINK_ENABLED_TO_PLAIN = {"$dffe": "$dff", "$adffe": "$adff", "$sdffe": "$sdff"}
+
+
+def _reg_param_int(cell: dict[str, Any], name: str, default: int = 0) -> int:
+    """Read a Yosys binary-encoded register parameter as an integer."""
+    raw = cell.get("parameters", {}).get(name)
+    if raw is None:
+        return default
+    if isinstance(raw, int):
+        return raw
+    try:
+        return int(str(raw), 2)
+    except (TypeError, ValueError):
+        return default
+
+
+def _reg_zero_reset(cell: dict[str, Any]) -> bool:
+    """True when the register has no reset or a reset value made only of zero bits."""
+    params = cell.get("parameters", {})
+    for key in ("ARST_VALUE", "SRST_VALUE"):
+        raw = params.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            if any(ch != "0" for ch in raw):
+                return False
+        elif int(raw) != 0:
+            return False
+    return True
+
+
+def _reg_same_controls(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Compare clock/reset polarity and nets with numeric parameter normalization."""
+    for pname in ("CLK_POLARITY", "ARST_POLARITY", "SRST_POLARITY"):
+        if _reg_param_int(a, pname) != _reg_param_int(b, pname):
+            return False
+    for port in ("CLK", "ARST", "SRST"):
+        pa = a.get("connections", {}).get(port)
+        pb = b.get("connections", {}).get(port)
+        if (pa is None) != (pb is None):
+            return False
+        if pa is not None and list(pa) != list(pb):
+            return False
+    return True
+
+
+def apply_pipeline_enable_sink(doc: dict[str, Any], top: str, debug: bool = False) -> bool:
+    """Sink an enabled zero-reset pipeline's enables to the final stage.
+
+    For a K >= 2 stage zero-reset pipeline whose 1-bit enable shift chain
+    `e_0 -> e_1 -> ... -> e_{K-1}` drives enabled registers (`$dffe/$adffe/
+    $sdffe`) at every stage: if every enabled register of stage s < K-1 either
+      A) has its Q bits feeding only a pure zero-reset delay-register chain of
+         exactly K-1-s stages (no intermediate tap), or
+      B) has its Q bits reaching (through combinational cells only) nothing but
+         the D ports of stage s+1 enabled registers,
+    then all early-stage enables are stripped and `e_{K-1}` is applied to the
+    final register of each condition-A delay chain.  The transformed pipeline
+    is cycle-equivalent to the original for every reachable input sequence.
+    """
+    mod = doc["modules"][top]
+    cells = mod.get("cells", {})
+
+    def _width(cell: dict[str, Any]) -> int:
+        w = cell.get("connections", {}).get("Q", [])
+        return len(w)
+
+    drivers: dict[int, list[tuple[str, str, int]]] = {}
+    consumers: dict[int, list[tuple[str, str, int]]] = {}
+    for cname, cell in cells.items():
+        dirs = cell.get("port_directions", {})
+        for port, bits in cell.get("connections", {}).items():
+            is_out = dirs.get(port) == "output"
+            for idx, bit in enumerate(bits):
+                if not isinstance(bit, int):
+                    continue
+                if is_out:
+                    drivers.setdefault(bit, []).append((cname, port, idx))
+                else:
+                    consumers.setdefault(bit, []).append((cname, port, idx))
+    top_outputs: set[int] = set()
+    input_bits: set[int] = set()
+    for pinfo in mod.get("ports", {}).values():
+        for bit in pinfo.get("bits", []):
+            if isinstance(bit, int):
+                if pinfo.get("direction") == "output":
+                    top_outputs.add(bit)
+                else:
+                    input_bits.add(bit)
+
+    def _q_bits(cell: dict[str, Any]) -> list[Any]:
+        return list(cell.get("connections", {}).get("Q", []))
+
+    def _d_bits(cell: dict[str, Any]) -> list[Any]:
+        return list(cell.get("connections", {}).get("D", []))
+
+    def _follow_delay_chain(qbit: int, length: int, ref: dict[str, Any]):
+        """Follow `length` pure zero-reset delay registers holding one Q lane."""
+        chain: list[tuple[str, int]] = []
+        cur: Any = qbit
+        for _ in range(length):
+            if not isinstance(cur, int):
+                return None
+            cons = consumers.get(cur, [])
+            if len(cons) != 1 or cur in top_outputs:
+                return None
+            cname, port, idx = cons[0]
+            dcell = cells.get(cname)
+            if dcell is None or port != "D":
+                return None
+            if dcell.get("type") not in _SINK_PLAIN_TYPES:
+                return None
+            if not _reg_zero_reset(dcell) or not _reg_same_controls(dcell, ref):
+                return None
+            dbits = _d_bits(dcell)
+            qbits = _q_bits(dcell)
+            if idx >= len(dbits) or idx >= len(qbits):
+                return None
+            chain.append((cname, idx))
+            cur = qbits[idx]
+        return chain
+
+    def _cone_ok(qbit: int, next_group: set[str]) -> bool:
+        """Check every fanout endpoint of qbit is the D of a next-stage enabled reg."""
+        stack: list[Any] = [qbit]
+        seen_bits: set[int] = set()
+        seen_cells: set[str] = set()
+        while stack:
+            b = stack.pop()
+            if not isinstance(b, int) or b in seen_bits:
+                continue
+            seen_bits.add(b)
+            for cname, port, _idx in consumers.get(b, []):
+                cell = cells.get(cname)
+                if cell is None:
+                    return False
+                ctype = cell.get("type", "")
+                if ctype in _SINK_ENABLED_TYPES:
+                    if cname in next_group and port == "D":
+                        continue
+                    return False
+                if ctype in _SINK_PLAIN_TYPES or not ctype.startswith("$") or SEQ_CELL_RE.fullmatch(ctype):
+                    return False
+                if cname in seen_cells:
+                    continue
+                seen_cells.add(cname)
+                dirs = cell.get("port_directions", {})
+                for outp, obits in cell.get("connections", {}).items():
+                    if dirs.get(outp) == "output":
+                        stack.extend(obits)
+        return True
+
+    # Identify all 1-bit plain zero-reset shift-register chains
+    plain1: dict[str, dict[str, Any]] = {}
+    for cname, cell in cells.items():
+        if cell.get("type") not in _SINK_PLAIN_TYPES:
+            continue
+        if _width(cell) != 1 or not _reg_zero_reset(cell):
+            continue
+        d = _d_bits(cell)
+        q = _q_bits(cell)
+        if len(d) == 1 and len(q) == 1 and isinstance(d[0], int) and isinstance(q[0], int):
+            plain1[cname] = cell
+    d_to_reg = {cells[c]["connections"]["D"][0]: c for c in plain1}
+    q_driven = {cells[c]["connections"]["D"][0] for c in plain1}
+    starts = [c for c in plain1 if cells[c]["connections"]["D"][0] not in
+              {cells[o]["connections"]["Q"][0] for o in plain1}]
+    starts.sort()
+
+    # Try each candidate shift chain; return True on the first valid pipeline.
+    for start in starts:
+        chain = [start]
+        seen = {start}
+        while True:
+            q = cells[chain[-1]]["connections"]["Q"][0]
+            nxt = d_to_reg.get(q)
+            if nxt is None or nxt in seen:
+                break
+            seen.add(nxt)
+            chain.append(nxt)
+        if len(chain) < 2:
+            continue
+        level_of: dict[int, int] = {}
+        level_of[cells[chain[0]]["connections"]["D"][0]] = 0
+        for i, rn in enumerate(chain):
+            level_of[cells[rn]["connections"]["Q"][0]] = i + 1
+        groups: dict[int, list[str]] = {}
+        for cname, cell in cells.items():
+            if cell.get("type") not in _SINK_ENABLED_TYPES:
+                continue
+            en = cell.get("connections", {}).get("EN", [])
+            if len(en) != 1 or not isinstance(en[0], int) or en[0] not in level_of:
+                continue
+            lv = level_of[en[0]]
+            groups.setdefault(lv, []).append(cname)
+        if not groups:
+            continue
+        max_lv = max(groups)
+        if max_lv < 1 or any(lv not in groups for lv in range(max_lv + 1)):
+            if debug:
+                print(f"[sink-debug] chain={chain} levels={sorted(groups)} non-contiguous")
+            continue
+        k_depth = max_lv + 1
+
+        ok = True
+        last_req: dict[str, set[int]] = {}
+        delay_members: set[str] = set()
+        for s in range(k_depth - 1):
+            next_group = set(groups.get(s + 1, []))
+            length = k_depth - 1 - s
+            for cname in groups.get(s, []):
+                cell = cells[cname]
+                qbits = _q_bits(cell)
+                for idx, qb in enumerate(qbits):
+                    if not isinstance(qb, int):
+                        ok = False
+                        break
+                    dchain = _follow_delay_chain(qb, length, cell)
+                    if dchain is not None:
+                        delay_members.update(nm for nm, _idx in dchain)
+                        last_name, last_idx = dchain[-1]
+                        last_req.setdefault(last_name, set()).add(last_idx)
+                        continue
+                    if _cone_ok(qb, next_group):
+                        continue
+                    ok = False
+                    if debug:
+                        print(
+                            f"[sink-debug] chain_ok=False stage={s} cell={cname} bit={idx} "
+                            f"q={qb} len={length} type={cell.get('type')}"
+                        )
+                    break
+                if not ok:
+                    break
+            if not ok:
+                break
+        if not ok:
+            continue
+        for dcname, lanes in last_req.items():
+            dcell = cells.get(dcname)
+            if dcell is None or dcell.get("type") not in _SINK_PLAIN_TO_ENABLED:
+                ok = False
+                break
+            if len(_q_bits(dcell)) != len(lanes):
+                ok = False
+                if debug:
+                    print(f"[sink-debug] delay reg {dcname} partial lanes {sorted(lanes)}")
+                break
+        if not ok:
+            continue
+
+        # Chain entry i produces enable level i+1; the final stage uses level
+        # K-1, which is the Q of chain[K-2] (the possible extra output-valid
+        # shift register at level K is intentionally left untouched).
+        e_last = cells[chain[k_depth - 2]]["connections"]["Q"][0]
+        for s in range(k_depth - 1):
+            for cname in groups.get(s, []):
+                cell = cells[cname]
+                plain = _SINK_ENABLED_TO_PLAIN.get(cell.get("type", ""))
+                if plain is None:
+                    ok = False
+                    break
+                cell["type"] = plain
+                cell.get("connections", {}).pop("EN", None)
+                cell.get("port_directions", {}).pop("EN", None)
+                cell.get("parameters", {}).pop("EN_POLARITY", None)
+            if not ok:
+                break
+        if not ok:
+            # Restore is impossible after partial mutation; validate before
+            # mutating would be cleaner, so this branch should never trigger.
+            return False
+        for dcname in last_req:
+            cell = cells[dcname]
+            en_type = _SINK_PLAIN_TO_ENABLED[cell["type"]]
+            cell["type"] = en_type
+            cell.setdefault("connections", {})["EN"] = [e_last]
+            cell.setdefault("port_directions", {})["EN"] = "input"
+            cell.setdefault("parameters", {})["EN_POLARITY"] = "0" * 31 + "1"
+        # Rename the rewritten pipeline registers (and every register of the
+        # condition-A delay chains) so name-based sequential equivalence proofs
+        # do not assert that their *changed* state functions are equal.  The
+        # rename is a pure naming change; outputs still match by port name and
+        # Yosys equiv_induct then closes the unbounded output-equivalence proof.
+        touched_bits: set[int] = set()
+        for s in range(k_depth - 1):
+            for cname in groups.get(s, []):
+                for bit in _q_bits(cells[cname]):
+                    if isinstance(bit, int):
+                        touched_bits.add(bit)
+        for dcname in set(last_req) | delay_members:
+            for bit in _q_bits(cells[dcname]):
+                if isinstance(bit, int):
+                    touched_bits.add(bit)
+        netnames = mod.get("netnames", {})
+        port_names = set(mod.get("ports", {}).keys())
+        used_names = set(netnames.keys())
+        for key in sorted(list(netnames.keys())):
+            if key in port_names:
+                continue
+            info = netnames.get(key)
+            if not info or not any(
+                isinstance(bit, int) and bit in touched_bits for bit in info.get("bits", [])
+            ):
+                continue
+            base = re.sub(r"[^A-Za-z0-9_]", "_", key).strip("_") or "reg"
+            fresh = f"{base}_v10sunk"
+            while fresh in used_names:
+                fresh += "_"
+            used_names.add(fresh)
+            netnames[fresh] = netnames.pop(key)
+        if debug:
+            print(
+                f"[sink-debug] applied K={k_depth} chain={chain[:k_depth]} "
+                f"early_groups={ {s: len(groups[s]) for s in range(k_depth - 1)} } "
+                f"delay_last={sorted(last_req)}"
+            )
+        return True
+    return False
+
+
 def _collect_cmp_sub_matches(
     mod: dict[str, Any],
 ) -> tuple[
@@ -1656,7 +2008,9 @@ def apply_abs_diff_add_share(doc: dict[str, Any], top: str) -> bool:
     return changed
 
 
-def apply_sklansky_arithmetic(doc: dict[str, Any], top: str, tree: str = "sklansky") -> bool:
+def apply_sklansky_arithmetic(
+    doc: dict[str, Any], top: str, tree: str = "sklansky", skip_inc: bool = False
+) -> bool:
     """Replace wide unsigned $add/$sub and 1-bit incrementers with prefix trees.
 
     tree: "sklansky" (minimum depth, high fanout), "bk" (Brent-Kung, max fanout
@@ -1693,13 +2047,19 @@ def apply_sklansky_arithmetic(doc: dict[str, Any], top: str, tree: str = "sklans
         # gated only at the final XOR stage (verified downstream by equiv check).
         b_nonzero = [i for i, bit in enumerate(b) if bit != "0"]
         a_nonzero = [i for i, bit in enumerate(a) if bit != "0"]
-        if len(b_nonzero) == 1 and b_nonzero[0] == 0 and len(a_nonzero) >= 6:
+        inc_a = len(b_nonzero) == 1 and b_nonzero[0] == 0 and len(a_nonzero) >= 6
+        inc_b = len(a_nonzero) == 1 and a_nonzero[0] == 0 and len(b_nonzero) >= 6
+        if skip_inc and (inc_a or inc_b):
+            # Two-operand-only mode: leave lightweight 1-bit incrementers and
+            # late carry-in stages untouched.
+            continue
+        if inc_a:
             if not any(bit in tainted for bit in a):
                 sums, _, _ = add_tree(a, ["0"] * len(y), cin=b[0], out_width=len(y))
                 pb.assign_bus(cname, sums, y)
                 changed = True
             continue
-        if len(a_nonzero) == 1 and a_nonzero[0] == 0 and len(b_nonzero) >= 6:
+        if inc_b:
             if not any(bit in tainted for bit in b):
                 sums, _, _ = add_tree(b, ["0"] * len(y), cin=a[0], out_width=len(y))
                 pb.assign_bus(cname, sums, y)
@@ -1708,7 +2068,7 @@ def apply_sklansky_arithmetic(doc: dict[str, Any], top: str, tree: str = "sklans
         if any(bit in tainted for bit in a + b):
             continue
         # Detect cascaded adder: (x + y) + cin
-        if len(b_nonzero) == 1 and b_nonzero[0] == 0:
+        if not skip_inc and len(b_nonzero) == 1 and b_nonzero[0] == 0:
             a_trim = tuple(a)
             if a_trim in add_drivers and add_drivers[a_trim][0] != cname:
                 p_name, p_cell = add_drivers[a_trim]
@@ -1831,6 +2191,7 @@ def partition_2state_subcircuit(
 
 RTLIL_ARITH_RULES = [
     "preadd-retime",
+    "pipeline-enable-sink",
     "abs-diff-add-share",
     "addsub-mux-share",
     "hybrid-cmp-sub",
@@ -1839,6 +2200,7 @@ RTLIL_ARITH_RULES = [
     "sklansky-arith",
     "kogge-stone-arith",
     "brent-kung-arith",
+    "kogge-stone-2op",
     "cmp-sub-drop-sweep",
 ]
 
@@ -1882,6 +2244,10 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         'techmap\nopt -fast\nabc -g gates -script "+strash; dch; map; mfs2; cleanup"\nopt_clean',
     ),
     (
+        "xsafe-gates-bal-mfs",
+        'techmap\nopt -fast\nabc -g gates -script "+strash; balance; rewrite -l; refactor -l; balance; dch; map; mfs2; cleanup"\nopt_clean',
+    ),
+    (
         "xsafe-synch2",
         'techmap\nopt -fast\nabc -g aig -script "+strash; &get -n; &synch2; &put; balance"\nopt_clean',
     ),
@@ -1915,6 +2281,7 @@ XSAFE_LUT_SYN_RECIPES: tuple[str, ...] = (
     "xsafe-syn3-lut4",
     "xsafe-fraig-syn3-lut4",
     "xsafe-syn3-dc2",
+    "xsafe-gates-bal-mfs",
 )
 
 # Expensive optional recipes (kept out of the default list: zero wins and very
@@ -1930,6 +2297,17 @@ XSAFE_OPTIONAL_ABC_RECIPES: dict[str, str] = {
 # near-seed path; they remain in the full recipe list for best/timing seeds.
 XSAFE_NEAR_SEED_RECIPES: tuple[str, ...] = (
     "xsafe-share",
+)
+
+# Complementary Pass-2 polish recipes run once on the Phase-4 Pass-1 winner
+# (only when Pass 1 refreshed the best netlist).  Each recipe is cheap and
+# applied independently to the same winning netlist in a single parallel batch.
+XSAFE_PASS2_POLISH_RECIPES: tuple[str, ...] = (
+    "xsafe-level-aig",
+    "xsafe-dc2-bal-rw",
+    "xsafe-resyn2rs",
+    "xsafe-simple-bal",
+    "xsafe-cmos-dch",
 )
 
 
@@ -2081,6 +2459,10 @@ def _generate_arith_candidate(
         c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
         c2 = apply_sklansky_arithmetic(doc, top, tree="ks")
         changed = c1 or c2
+    elif mode == "kogge-stone-2op":
+        c1 = apply_addsub_mux_sharing(doc, top, use_sklansky=True)
+        c2 = apply_sklansky_arithmetic(doc, top, tree="ks", skip_inc=True)
+        changed = c1 or c2
     elif isinstance(mode, str) and (mode.startswith("prefix-") or mode.startswith("drop-")):
         changed = apply_cmp_sub_fusion(doc, top, mode=mode)
     elif mode == "abs-diff-add-share":
@@ -2110,6 +2492,17 @@ def _generate_arith_candidate(
             )
             if dff_doc and top in dff_doc.get("modules", {}):
                 if apply_pipeline_preadd_retiming(dff_doc, top):
+                    doc = dff_doc
+                    changed = True
+    elif mode == "pipeline-enable-sink":
+        changed = apply_pipeline_enable_sink(doc, top)
+        if not changed and pre_elab_doc is None:
+            dff_doc = _elaborate_json(
+                source, top, os.path.join(work_dir, "_dff_elab"),
+                opts="opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean",
+            )
+            if dff_doc and top in dff_doc.get("modules", {}):
+                if apply_pipeline_enable_sink(dff_doc, top):
                     doc = dff_doc
                     changed = True
     else:
@@ -2481,7 +2874,7 @@ def _record_non_winning_sinks(
                 "label": label,
             })
             near_sink.sort(key=lambda s: (s["area"], float(s.get("delay_ps") or 0.0), s["label"]))
-            del near_sink[4:]
+            del near_sink[3:]
     if (
         timing_sink is not None
         and eval_mode == "full_sta"
@@ -2501,7 +2894,7 @@ def _record_non_winning_sinks(
                 "label": label,
             })
             timing_sink.sort(key=lambda s: (float(s.get("delay_ps") or 1e9), s["area"], s["label"]))
-            del timing_sink[4:]
+            del timing_sink[3:]
 
 
 def _prescreen_candidate(
@@ -2726,7 +3119,7 @@ def run_local_cross_layer(
     }
     history: list[dict[str, Any]] = []
     # Phase 1-3 near seeds are profiled only (no equivalence check yet); up to
-    # two smallest-area timing-violating candidates and up to two
+    # three smallest-area timing-violating candidates and up to three
     # delay-improved area-near candidates are kept as Phase-4 seeds.
     local_near_seeds: list[dict[str, Any]] = []
     local_timing_seeds: list[dict[str, Any]] = []
@@ -2897,7 +3290,9 @@ def run_local_cross_layer(
         # Phase 2 & 3: Word-level RTLIL arithmetic transforms
         cmp_sub_seed: str | None = None
         prefix_arith_done = False
-        prefix_modes = ("sklansky-arith", "kogge-stone-arith", "brent-kung-arith")
+        prefix_modes = (
+            "sklansky-arith", "kogge-stone-arith", "brent-kung-arith", "kogge-stone-2op",
+        )
         for mode in RTLIL_ARITH_RULES:
             if mode == "cmp-sub-drop-sweep" and "no_drop_sweep" in ablation:
                 continue
@@ -3019,7 +3414,7 @@ def run_local_cross_layer(
                     cand = _generate_arith_candidate(
                         run_seed, baseline_rtl, top, mode, td, pre_elab_doc=cached_doc
                     )
-                    if not cand and mode == "preadd-retime":
+                    if not cand and mode in ("preadd-retime", "pipeline-enable-sink"):
                         dff_opts = "opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean"
                         dff_doc = _get_cached_elab(run_seed, opts=dff_opts)
                         if dff_doc:
@@ -3090,9 +3485,11 @@ def run_local_cross_layer(
 
     # Phase 4: ABC refinement (both `abc` and `full` modes).  Seeds are the
     # deduplicated [current best, original baseline], the small timing-violating
-    # near-seed portfolio and the delay-improved area-near seeds.  Each seed is
-    # elaborated/partitioned once and its recipes are prescreened in parallel
-    # with unique per-seed labels before deterministically verifying the winner.
+    # near-seed portfolio and the delay-improved area-near seeds.  All
+    # (seed, recipe) jobs from every eligible seed are flattened into ONE
+    # ThreadPoolExecutor batch; after deterministic prescreen ranking the
+    # globally best contender is verified once.  When Pass 1 refreshes best, a
+    # complementary single-batch Pass-2 polish is run on the new winner.
     if local_mode in ("abc", "full"):
         recipes = _active_abc_recipes(bool(state.get("deep_local", False)))
         seeds: list[dict[str, Any]] = []
@@ -3106,7 +3503,13 @@ def run_local_cross_layer(
             seeds.append({"rtl": rtl, "origin": origin, "kind": kind or origin, "area": area})
 
         _add_seed(best["rtl"], "best", best.get("area"), kind="best")
-        _add_seed(baseline_rtl, "baseline", base_area, kind="baseline")
+        # If Phases 1-3 already removed >=15% of the register area, the
+        # un-retimed baseline is dominated: skip its full recipe sweep.
+        base_seq_area = float(base_prof.get("seq_area", 0.0) or 0.0)
+        best_seq_area = float(best.get("seq_area", 0.0) or 0.0)
+        skip_baseline = base_seq_area > 0.0 and best_seq_area < base_seq_area * 0.85
+        if not skip_baseline:
+            _add_seed(baseline_rtl, "baseline", base_area, kind="baseline")
         for idx_n, near in enumerate(local_near_seeds):
             origin_n = "near" if idx_n == 0 else f"near{idx_n + 1}"
             _add_seed(near["rtl"], origin_n, near.get("area"), kind="near")
@@ -3115,60 +3518,92 @@ def run_local_cross_layer(
                 origin_t = "timing" if idx_t == 0 else f"timing{idx_t + 1}"
                 _add_seed(timing["rtl"], origin_t, timing.get("area"), kind="timing")
 
-        for seed in seeds:
-            origin = seed["origin"]
-            kind = seed["kind"]
-            seed_recipes = recipes
-            if kind == "near":
-                if score_mode == "weighted":
-                    near_allowed = set(XSAFE_NEAR_SEED_RECIPES) | {
-                        "xsafe-abc-D1", "xsafe-simple-bal", "xsafe-gates-mfs", "xsafe-cmos-dch",
-                        "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
-                    }
-                    seed_recipes = [r for r in recipes if r[0] in near_allowed]
-                else:
-                    seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
-            # Auxiliary seeds are pruned to bound wall-clock while preserving
-            # baseline (always eligible) and timing seeds (prefix trees start
-            # slightly wider and often shrink 4-6% under ABC/CMOS4/MFS mapping).
-            prune_ratio = 1.06 if kind == "timing" else 1.01
-            prune_ref = base_area if score_mode == "weighted" else float(best["area"])
-            if (
-                kind not in ("best", "baseline")
-                and seed.get("area") is not None
-                and float(seed["area"]) > prune_ref * prune_ratio
-            ):
-                continue
+        near_allowed = set(XSAFE_NEAR_SEED_RECIPES) | {
+            "xsafe-abc-D1", "xsafe-simple-bal", "xsafe-gates-mfs", "xsafe-cmos-dch",
+            "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
+            "xsafe-gates-bal-mfs",
+        }
+        pass2_recipe_map = dict(XSAFE_ABC_RECIPES)
 
-            with tempfile.TemporaryDirectory(prefix=f"abc_prep_{origin}_") as prep_dir:
+        with tempfile.TemporaryDirectory(prefix="abc_prep_all_") as prep_root:
+            tasks: list[tuple[int, str, str, str, dict[str, Any]]] = []
+            for si, seed in enumerate(seeds):
+                origin = seed["origin"]
+                kind = seed["kind"]
+                seed_recipes = recipes
+                if kind == "near":
+                    if score_mode == "weighted":
+                        seed_recipes = [r for r in recipes if r[0] in near_allowed]
+                    else:
+                        seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
+                # Auxiliary seeds are pruned to bound wall-clock while preserving
+                # baseline (always eligible) and timing seeds (prefix trees start
+                # slightly wider and often shrink 4-6% under ABC/CMOS4/MFS mapping).
+                prune_ratio = 1.06 if kind == "timing" else 1.01
+                prune_ref = base_area if score_mode == "weighted" else float(best["area"])
+                if (
+                    kind not in ("best", "baseline")
+                    and seed.get("area") is not None
+                    and float(seed["area"]) > prune_ref * prune_ratio
+                ):
+                    continue
+                prep_dir = os.path.join(prep_root, f"prep_{si}_{origin}")
                 cached_doc = elab_cache.get((_local_seed_key(seed["rtl"]), None))
                 prepared = _prepare_xsafe_seed(
                     seed["rtl"], baseline_rtl, top, prep_dir, pre_elab_doc=cached_doc
                 )
                 if not prepared:
                     continue
-
-                def _run_recipe_item(arg: tuple[int, tuple[str, str]]):
-                    idx, (recipe_name, recipe_cmd) = arg
+                for recipe_name, recipe_cmd in seed_recipes:
                     label = recipe_name if origin == "best" else f"{recipe_name}__{origin}"
-                    with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
-                        rcand = _run_xsafe_abc_from_prepared(prepared, recipe_name, recipe_cmd, td)
-                    if not rcand:
-                        return None
-                    ps = _prescreen_candidate(
-                        rcand, label, top, work_dir, eda_timeout, eval_mode, constr_path
-                    )
-                    return (idx, label, rcand, ps)
+                    tasks.append((len(tasks), label, recipe_name, recipe_cmd, prepared))
 
-                tasks = list(enumerate(seed_recipes))
+            def _run_abc_task(arg: tuple[int, str, str, str, dict[str, Any]]):
+                idx, label, recipe_name, recipe_cmd, prepared = arg
+                with tempfile.TemporaryDirectory(prefix=f"abc_{recipe_name}_") as td:
+                    rcand = _run_xsafe_abc_from_prepared(prepared, recipe_name, recipe_cmd, td)
+                if not rcand:
+                    return None
+                ps = _prescreen_candidate(
+                    rcand, label, top, work_dir, eda_timeout, eval_mode, constr_path
+                )
+                return (idx, label, rcand, ps)
+
+            if tasks:
                 if workers > 1 and len(tasks) > 1:
                     with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-                        raw_items = list(pool.map(_run_recipe_item, tasks))
+                        raw_items = list(pool.map(_run_abc_task, tasks))
                 else:
-                    raw_items = [_run_recipe_item(t) for t in tasks]
+                    raw_items = [_run_abc_task(t) for t in tasks]
                 batch = [it for it in raw_items if it is not None]
                 if batch:
+                    pass1_prev_key = _local_seed_key(best["rtl"])
                     _commit_prescreened_batch(batch, "local_abc")
+                    if _local_seed_key(best["rtl"]) != pass1_prev_key:
+                        # Pass-2 complementary polish on the Pass-1 winner only.
+                        p2dir = os.path.join(prep_root, "pass2_prep")
+                        p2prepared = _prepare_xsafe_seed(
+                            best["rtl"], baseline_rtl, top, p2dir,
+                            pre_elab_doc=elab_cache.get((_local_seed_key(best["rtl"]), None)),
+                        )
+                        if p2prepared:
+                            p2tasks = [
+                                (
+                                    i, f"{rn}__pass2", rn,
+                                    pass2_recipe_map[rn], p2prepared,
+                                )
+                                for i, rn in enumerate(XSAFE_PASS2_POLISH_RECIPES)
+                                if rn in pass2_recipe_map
+                            ]
+                            if p2tasks:
+                                if workers > 1 and len(p2tasks) > 1:
+                                    with ThreadPoolExecutor(max_workers=min(workers, len(p2tasks))) as pool:
+                                        raw_p2 = list(pool.map(_run_abc_task, p2tasks))
+                                else:
+                                    raw_p2 = [_run_abc_task(t) for t in p2tasks]
+                                p2batch = [it for it in raw_p2 if it is not None]
+                                if p2batch:
+                                    _commit_prescreened_batch(p2batch, "local_abc_pass2")
 
     best["history"] = history
     best["elapsed_sec"] = time.time() - t0
@@ -3292,6 +3727,7 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
             ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
             ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
+            ("xsafe-gates-bal-mfs", recipe_map["xsafe-gates-bal-mfs"]),
         ]
         arith_modes = ("kogge-stone-arith", "bk-widest", "bk-all12")
     else:
@@ -3434,6 +3870,7 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
             ("xsafe-syn3-lut4", recipe_map["xsafe-syn3-lut4"]),
             ("xsafe-fraig-syn3-lut4", recipe_map["xsafe-fraig-syn3-lut4"]),
             ("xsafe-syn3-dc2", recipe_map["xsafe-syn3-dc2"]),
+            ("xsafe-gates-bal-mfs", recipe_map["xsafe-gates-bal-mfs"]),
         ])
     best_result: dict[str, Any] | None = None
     with tempfile.TemporaryDirectory(prefix="polish_prep_") as prep_dir:

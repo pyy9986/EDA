@@ -266,12 +266,35 @@ def _seq_area_guidance(state: dict[str, Any], stage: str = "base") -> str:
     )
 
 
+def _four_state_guard(state: dict[str, Any]) -> str:
+    """One-line generic four-state literal guard when the baseline has explicit x/z."""
+    if not _has_explicit_xz_source(state.get("baseline_rtl", "")):
+        return ""
+    return (
+        "\n- **四态字面量铁律**：源码含显式 'x/'z 赋值，必须原样保留所有 'x/'z 赋值分支与触发条件，"
+        "严禁改为 0/保持旧值/删除，否则必触发四态等价失败。"
+    )
+
+
+def _has_explicit_xz_source(source: Any) -> bool:
+    text = str(source or "")
+    if not text:
+        return False
+    try:
+        from agent import local_opt
+
+        return bool(local_opt._has_explicit_xz(text))
+    except Exception:
+        return False
+
+
 def format_tactical_hints(state: dict[str, Any]) -> str:
     ctype = state.get("circuit_type", "comb")
     is_full_sta = _is_full_sta(state)
     if _bare_prompt_enabled():
         return (
             "- 在保证功能 100% 等价与不恶化时序护栏的前提下，尽量降低综合面积。"
+            + _four_state_guard(state)
         )
     if _compact_prompt_enabled():
         base_hints = (
@@ -283,7 +306,11 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
     else:
         base_hints = SEQ_HINTS if ctype == "seq" else COMB_HINTS
     if state.get("strategy") == "langgraph_v1":
-        return base_hints + ("\n\n" + _full_sta_note(_is_weighted_score(state)) if is_full_sta else "")
+        return (
+            base_hints
+            + ("\n\n" + _full_sta_note(_is_weighted_score(state)) if is_full_sta else "")
+            + _four_state_guard(state)
+        )
 
     tags = state.get("archetype_tags") or []
     sections = [base_hints]
@@ -319,6 +346,7 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
             text += "\n\n### 历史失败反模式警示（务必避开）\n" + "\n".join(f"- {a}" for a in a_hints)
     if is_full_sta:
         text += "\n\n" + _full_sta_note(_is_weighted_score(state))
+    text += _four_state_guard(state)
     return text
 
 

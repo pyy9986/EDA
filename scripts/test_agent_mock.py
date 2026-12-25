@@ -959,6 +959,7 @@ def test_scenarios() -> None:
         assert set(local_opt.XSAFE_STA_AWARE_RECIPES) == {"xsafe-cmos-dch", "xsafe-gates-mfs", "xsafe-synch2"}
         assert set(local_opt.XSAFE_LUT_SYN_RECIPES) == {
             "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
+            "xsafe-gates-bal-mfs",
         }
         assert "brent-kung-arith" in local_opt.RTLIL_ARITH_RULES
         assert '--score-mode", default="weighted"' in llm_src, "llm_agent.py must default to --score-mode weighted"
@@ -1083,6 +1084,174 @@ def test_scenarios() -> None:
             "base_area": 500.0, "best_area": 520.0, "base_delay_ps": 1000.0, "best_delay_ps": 700.0,
         }) is False  # weighted gain +7.0% already strong -> skip 2-branch portfolio
         print("[PASS] full_sta_pipeline: 综合/分类/护栏/Prompt/独立台账/Step1-3回归全部通过！")
+
+        # ===== v10 generic upgrades: source enable factoring, pipeline enable sink,
+        # kogge-stone-2op, xsafe-gates-bal-mfs, Pass-2 polish, x/z prompt guard =====
+        print("\n=== [v10] 通用改造单测（factor-enable / enable-sink / ks2op / Pass2 / 四态护栏）===")
+        rule_names = [name for name, _ in local_opt.SOURCE_RULES]
+        assert "src-factor-enable" in rule_names, rule_names
+        assert (
+            rule_names.index("src-counter-wrap")
+            < rule_names.index("src-factor-enable")
+            < rule_names.index("src-gate-acc")
+        ), rule_names
+        assert "kogge-stone-2op" in local_opt.RTLIL_ARITH_RULES
+        assert "pipeline-enable-sink" in local_opt.RTLIL_ARITH_RULES
+        v10_recipes = dict(local_opt.XSAFE_ABC_RECIPES)
+        assert "xsafe-gates-bal-mfs" in v10_recipes, sorted(v10_recipes)
+        assert "mfs2" in v10_recipes["xsafe-gates-bal-mfs"]
+        assert "xsafe-gates-bal-mfs" in local_opt.XSAFE_LUT_SYN_RECIPES
+        assert tuple(local_opt.XSAFE_PASS2_POLISH_RECIPES) == (
+            "xsafe-level-aig", "xsafe-dc2-bal-rw", "xsafe-resyn2rs",
+            "xsafe-simple-bal", "xsafe-cmos-dch",
+        )
+        assert all(r in v10_recipes for r in local_opt.XSAFE_PASS2_POLISH_RECIPES)
+        # Broadened anti-hardcoding audit over all optimization/flow agent modules.
+        v10_private_tokens = [
+            "dividend_save", "dataOut", "dataIn", "stack_mem", "data_out_reg",
+            "ready_add", "add_cnt", "end_cnt", "fifo_mac_ctrl", "iter_signed_alu",
+        ]
+        for rel in (
+            "agent/local_opt.py", "agent/experience.py", "agent/graph.py",
+            "agent/eda.py", "agent/classifier.py", "agent/prompts.py",
+            "agent/state.py", "agent/report.py",
+        ):
+            src = open(os.path.join(ROOT_DIR, rel), encoding="utf-8").read()
+            for tok in forbidden:
+                assert not re.search(rf"\b{re.escape(tok)}\b", src, re.I), (
+                    f"Hardcoded identifier '{tok}' found in {rel}!"
+                )
+            for tok in v10_private_tokens:
+                assert not re.search(rf"\b{re.escape(tok)}\b", src), (
+                    f"Hardcoded private signal '{tok}' found in {rel}!"
+                )
+
+        # 1) src-factor-enable: generic rewrite + real equivalence.
+        fac_src = (
+            "module fac_probe(input clk, input rst_n, input en, input cond,\n"
+            "  input [3:0] a, input [3:0] b, output reg [3:0] r);\n"
+            "  always @(posedge clk or negedge rst_n) begin\n"
+            "    if (!rst_n) r <= 4'd0;\n"
+            "    else if (en && cond) begin r <= a; end\n"
+            "    else if (en) begin r <= b; end\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        fac_out = local_opt.factor_common_enable(fac_src, "fac_probe")
+        assert fac_out != fac_src and "?" in fac_out and "else if (en)" in fac_out, fac_out
+        assert "en && cond" not in fac_out, fac_out
+        fdir = os.path.join(td, "v10_factor_enable_probe")
+        os.makedirs(fdir, exist_ok=True)
+        fbase = os.path.join(fdir, "base.v")
+        fcand = os.path.join(fdir, "cand.v")
+        open(fbase, "w", encoding="utf-8").write(fac_src)
+        open(fcand, "w", encoding="utf-8").write(fac_out)
+        feq = eda.check_equivalence(
+            gold_rtl=fbase, opt_rtl=fcand, top="fac_probe",
+            equiv_dir=os.path.join(fdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="seq",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert feq["status"] == "PASS", f"factor_common_enable equivalence failed: {feq}"
+        print(f"  - src-factor-enable: rewrite + equivalence {feq['status']} ({feq['evidence']})")
+
+        # 2) apply_pipeline_enable_sink: synthetic sync-reset $sdffe K=3 pipeline
+        #    (condition A delay chain + condition B inter-stage paths).
+        sink_src = (
+            "module sink_pipe_probe(\n"
+            "  input clk, input rst, input en, input [7:0] a, input [7:0] b,\n"
+            "  output reg [8:0] out_r, output [8:0] delayed, output o_valid\n"
+            ");\n"
+            "  reg vz1, vz2;\n"
+            "  reg [8:0] x0, d0, x1, d0_d1, d0_d2;\n"
+            "  always @(posedge clk) begin\n"
+            "    if (rst) begin\n"
+            "      vz1 <= 1'b0; vz2 <= 1'b0; out_r <= 9'd0;\n"
+            "      x0 <= 9'd0; d0 <= 9'd0; x1 <= 9'd0; d0_d1 <= 9'd0; d0_d2 <= 9'd0;\n"
+            "    end else begin\n"
+            "      vz1 <= en;\n"
+            "      vz2 <= vz1;\n"
+            "      d0_d1 <= d0;\n"
+            "      d0_d2 <= d0_d1;\n"
+            "      if (en) begin x0 <= a + b; d0 <= a - b; end\n"
+            "      if (vz1) x1 <= x0 + 9'd1;\n"
+            "      if (vz2) out_r <= x1 + 9'd2;\n"
+            "    end\n"
+            "  end\n"
+            "  assign delayed = d0_d2;\n"
+            "  assign o_valid = vz2;\n"
+            "endmodule\n"
+        )
+        sdir2 = os.path.join(td, "v10_pipeline_sink_probe")
+        os.makedirs(sdir2, exist_ok=True)
+        sink_base = os.path.join(sdir2, "base.v")
+        open(sink_base, "w", encoding="utf-8").write(sink_src)
+        sink_doc = local_opt._elaborate_json(
+            sink_src, "sink_pipe_probe", os.path.join(sdir2, "elab"),
+            opts="opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean",
+        )
+        assert sink_doc, "sink synthetic elaboration failed"
+        sink_types = {
+            c["type"] for c in sink_doc["modules"]["sink_pipe_probe"]["cells"].values()
+        }
+        assert "$sdffe" in sink_types and "$sdff" in sink_types, sink_types
+        import copy as _copy
+        sink_copy = _copy.deepcopy(sink_doc)
+        assert local_opt.apply_pipeline_enable_sink(sink_copy, "sink_pipe_probe") is True
+        assert local_opt.apply_pipeline_enable_sink(sink_copy, "sink_pipe_probe") is False
+        sink_cand = local_opt._generate_arith_candidate(
+            sink_src, sink_src, "sink_pipe_probe", "pipeline-enable-sink",
+            os.path.join(sdir2, "gen"),
+        )
+        assert sink_cand, "pipeline-enable-sink produced no candidate"
+        sink_cand_path = os.path.join(sdir2, "cand.v")
+        open(sink_cand_path, "w", encoding="utf-8").write(sink_cand)
+        sink_eq = eda.check_equivalence(
+            gold_rtl=sink_base, opt_rtl=sink_cand_path, top="sink_pipe_probe",
+            equiv_dir=os.path.join(sdir2, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=90, circuit_type="seq",
+            enable_formal=True, formal_timeout=12,
+        )
+        assert sink_eq["status"] == "PASS", f"pipeline-enable-sink equiv failed: {sink_eq}"
+        assert sink_eq["evidence"] == "VERIFIED-INDUCT", sink_eq.get("evidence")
+        print(
+            f"  - pipeline-enable-sink: synthetic $sdffe K=3 '{sink_eq['status']}' "
+            f"({sink_eq['evidence']})"
+        )
+        # Must not misfire on real sequential circuits without such a pipeline.
+        for cname, rel, top_name in (
+            ("case5", os.path.join("case", "case5", "rtl.v"), "verified_accu"),
+            ("case6", os.path.join("case", "case6", "rtl.v"), "LIFObuffer"),
+            ("case8", os.path.join("case", "case8", "rtl.v"), "verified_radix2_div"),
+            ("hidden_sim_01", os.path.join("test", "hidden_sim_01_fifo_mac.v"), "fifo_mac_ctrl"),
+            ("hidden_sim_02", os.path.join("test", "hidden_sim_02_iter_alu.v"), "iter_signed_alu"),
+        ):
+            nt_src = open(os.path.join(ROOT_DIR, rel), encoding="utf-8").read()
+            nt_doc = local_opt._elaborate_json(
+                nt_src, top_name, os.path.join(td, f"v10_sink_nt_{cname}"),
+                opts="opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean",
+            )
+            assert nt_doc and local_opt.apply_pipeline_enable_sink(nt_doc, top_name) is False, (
+                f"pipeline-enable-sink misfired on {cname}"
+            )
+        print("  - pipeline-enable-sink: no false trigger on 5 other sequential circuits")
+
+        # 3) explicit-x prompt guard (only for baselines holding 'x/'z literals)
+        guard_hint = prompts.format_tactical_hints(dict(
+            p_state,
+            baseline_rtl=(
+                "module demo_guard(input clk, input [3:0] d, output reg [3:0] q);\n"
+                "  always @(posedge clk) q <= d ? d : 4'hx;\n"
+                "endmodule\n"
+            ),
+        ))
+        assert "四态字面量铁律" in guard_hint and "严禁改为 0/保持旧值/删除" in guard_hint
+        assert "四态字面量铁律" not in prompts.format_tactical_hints(p_state)
+        refine_tpl = open(os.path.join(ROOT_DIR, "prompts", "rtl_refine.md"), encoding="utf-8").read()
+        assert "2–3 行" in refine_tpl and "≤80" in refine_tpl
+        assert "省略冗余注释与多余空行" in refine_tpl
+        print("  - prompt guard: explicit-x rule injected only when baseline has x/z; refine prompt compacted")
+        print("[PASS] v10 generic upgrades: factor-enable + pipeline-enable-sink + ks2op/Pass2 recipes + 4-state guard")
 
     print("\n========================================================")
     print("全部 11 项 LangGraph 闭环验收测试通过（0 Token 消耗）！")
