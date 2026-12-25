@@ -1,5 +1,12 @@
 # opti_demo
 
+> **最新终版成果（v11，`git_commit=c7806a3`，`full_sta` + `weighted` + 10/10 全量真实 `deepseek-flash` 调用）**
+> - **公开 8 例**：**8/8 PASS**，平均面积 **`-9.36%`**、平均延时 **`-21.90%`**、均加权 PPA **`W = +11.25`**（较 v10 `+10.03` 提升 **`+1.22 W`**）
+> - **自建盲测 2 例（非官方 hidden case）**：**2/2 PASS（均 `VERIFIED-INDUCT`）**，平均面积 **`-7.33%`**、平均延时 **`-13.81%`**、均加权 PPA **`W = +7.81`**（较 v10 `+5.99` 提升 **`+1.82 W`**；`hidden_sim_01` 实现真实 LLM×CrossLayer 1+1>2 突破 `+2.78 → +4.18`）
+> - **全量 10 例总计**：**10/10 PASS、10/10 延时全部净降、零回退**，平均面积 **`-8.95%`**（净降 `573.496 µm²` / 寄存器净降 `501.410 µm²`）、平均延时 **`-20.28%`**、均加权 PPA **`W = +10.56`**（较 v10 `+9.22` 提升 **`+1.34 W`**），正式台账见 [`experiments/results_sta_v11_final.csv`](experiments/results_sta_v11_final.csv)，完整技术报告见 [`docs/reports/大作业最终方案报告_v11.md`](docs/reports/大作业最终方案报告_v11.md)
+> - **一键复现**：`python scripts/run_v11_final.py --model deepseek-flash`（仅汇总已有台账：`python scripts/run_v11_final.py --summary-only`）
+> - *诚实边界*：全部 `delay_ps` 为 ABC Liberty 静态时序估算值（Nangate45 `typical`、`WireLoad="none"`、`INV_X1 / 10 fF`），不含布局布线寄生与签核 STA；`hidden_sim_01/02` 为自建盲测电路，非官方 hidden case。
+
 把一段 Verilog 交给 LLM 优化，并用开源 EDA 工具链自动判定该优化是否可被接受。
 
 ```
