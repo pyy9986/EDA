@@ -95,7 +95,34 @@ Agent 会自动执行：
 
 ---
 
-## 最新 v9 终版：full_sta + 加权得分 + ABC9/4-LUT 协同与全量 LLM（当前 `main` 默认）
+## 最新 v10 终版：多级流水使能下沉 + 共享使能提因子 + 全局合批/Pass-2 精修（当前 `main` 默认）
+
+项目全部主入口（`run_agent.py`、`llm_agent.py`、`run_demo.py`、`scripts/run_v10_final.py`）现已统一默认使用**完整 Yosys 面积**（含 `synth -flatten` / `memory` / `dfflibmap` 寄存器）与 **ABC Liberty 静态时序延时**（`ps`，`set_driving_cell INV_X1`、`set_load 10` fF、`WireLoad = "none"`），采用对齐课程公式（$S_{opt} = 0.5\cdot S_{area} + 0.3\cdot S_{delay} + 0.1\cdot S_{token} + 0.1\cdot S_{runtime}$）的加权得分判定模式与 **10/10 全用例必调 LLM 闭环**：
+
+- **v10 新增通用机制**（全部设计无关、零硬编码、串并行确定性一致）：`src-factor-enable` 共享使能提因子 + `xsafe-gates-bal-mfs` 配方；`pipeline-enable-sink` 多级流水使能下沉 + `kogge-stone-2op` 双操作数 Kogge-Stone 前缀；Phase-4 `(seed, recipe)` 全局合批、单次 `_commit_prescreened_batch`、高寄存器降幅剪枝 `baseline` 种子、3 槽位种子池与 Pass-2 五配方互补精修（`xsafe-level-aig` / `xsafe-dc2-bal-rw` / `xsafe-resyn2rs` / `xsafe-simple-bal` / `xsafe-cmos-dch`）；`prompts/rtl_refine.md` 精简为 2–3 行 ≤80 字计划 + 紧凑代码块；显式 `'x/'z` 基线自动注入四态字面量保留铁律。
+- **v10 终版实测结果**（独立台账 [`experiments/results_sta_v10_final.csv`](experiments/results_sta_v10_final.csv)，终版报告 [`docs/reports/大作业最终方案报告_v10.md`](docs/reports/大作业最终方案报告_v10.md)）：
+  - **公开 8 例**：**8/8（100%）接受且 8/8 延时全部净降**，平均完整面积 **-7.60%**（v9 -5.96%），平均 ABC 静态延时 **-20.77%**，平均加权分 **$W = +10.03$**（组合 `+10.67` / 时序 `+9.39`，较 v9 **+8.1%**），**8 次 LLM 调用 / 26,113 Token**（较 v9 降 **10.2%**）/ **269.92 s**（较 v9 降 7.4%）；
+  - **自建盲测 2 例**（无预置 TB，`--equiv-tb auto`，**非官方 hidden**）：**2/2 接受**，平均面积 **-4.80%**、平均延时 **-11.98%**（$W = +5.99$，较 v9 **+7.7%**），2 次 LLM 调用 / **7,463 Token** / **89.79 s**；
+  - **全量 10 例**：**10/10 接受、10/10 全量真实调用 `deepseek-flash`（10 次调用，每例 1 次）、10/10 延时全部净降**，平均面积 **-7.04%**、平均延时 **-19.01%**、平均加权分 **$W = +9.22$**（较 v9 +8.0%），总 Token **33,576**（较 v9 降 **17.9%**）、总耗时 **359.71 s**（较 v9 降 8.4%）；
+  - **逐题刷新**：`case4` `-16.76% / -5.83% (W=+10.13)`（Pass-2 `xsafe-dc2-bal-rw`）；`case5` `-11.30% / -2.15% (W=+6.29, 双降)`（`src-factor-enable` + `xsafe-gates-bal-mfs`）；`case6` `-8.98% / -18.74% (W=+10.11)`（Pass-2 `xsafe-level-aig`）；`case7` `-10.83% / -31.58% (W=+14.89, VERIFIED-INDUCT)`（`pipeline-enable-sink` + `kogge-stone-2op` + `xsafe-fraig-syn3-lut4`）；盲测 `hidden_sim_02` `-8.29% / -16.85% (W=+9.20)`；
+  - **诚实披露**：本机最终台账全量端到端耗时 392.59 → 359.71 s（-8.4%），**未达到交接计划预期的 35–45% 提速目标**；`delay_ps` 为 ABC `stime -p` 静态时序估算（`INV_X1 / 10 fF / WireLoad="none"`），非布线签核 STA；盲测 2 例为自建非官方 hidden；`case3` 的 `+4.31%` 面积为加权 Pareto 取舍（可用 `--score-mode strict` 切换）。
+- **冻结隔离原则**：历史台账 `experiments/results.csv`（demo 口径）、`experiments/results_sta.csv`（旧版 `full_sta`）、`results_sta_v7_final.csv`、`results_sta_v8_final.csv`、`results_sta_v9_final.csv` 及对应历史报告（`_v7/_v8/_v9/_full_sta`）全部只读冻结，严禁混拼。
+
+```powershell
+# 1. v10 终版全量 10 例一键验收（默认 full_sta + score-mode=weighted + 10/10 全量调 LLM，支持 --resume）
+python scripts/run_v10_final.py --model deepseek-flash
+
+# 2. v10 台账只读复算汇总（0 API）
+python scripts/run_v10_final.py --summary-only
+
+# 3. 单用例运行示例（支持 --score-mode weighted / strict 与可选 --ares-skip-llm）
+python run_agent.py --baseline case/case4/rtl.v --model deepseek-flash --score-mode weighted --no-csv --exp-tag demo_case4
+
+# 4. 0-Token 回归与冻结校验（不消耗 API）
+python scripts/test_agent_mock.py; python scripts/test_equiv_v3.py; python scripts/verify_v6_core_report.py
+```
+
+## v9 历史终版：full_sta + 加权得分 + ABC9/4-LUT 协同与全量 LLM（只读归档）
 
 项目全部主入口（`run_agent.py`、`llm_agent.py`、`run_demo.py`、`scripts/run_v9_final.py`）现已统一默认使用**完整 Yosys 面积**（含 `synth -flatten` / `memory` / `dfflibmap` 寄存器）与 **ABC Liberty 静态时序延时**（`ps`，`set_driving_cell INV_X1`、`set_load 10` fF、`WireLoad = "none"`），采用对齐课程公式（$S_{opt} = 0.5\cdot S_{area} + 0.3\cdot S_{delay} + 0.1\cdot S_{token} + 0.1\cdot S_{runtime}$）的加权得分判定模式与 **10/10 全用例必调 LLM 闭环**：
 
