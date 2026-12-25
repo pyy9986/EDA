@@ -81,10 +81,10 @@ def main() -> None:
                     help="0-Token 本地跨层优化模式：none=关闭 / src=仅源码重写 / rtlil=仅RTLIL算术改写 / abc=仅四态隔离ABC / full=全栈")
     ap.add_argument("--deep-local", action="store_true",
                     help="显式启用可选慢速 ABC 配方 xsafe-deepsyn（默认关闭；仅影响 0-Token 本地引擎）")
-    ap.add_argument("--ares-skip-llm", action="store_true", default=True,
-                    help="兼容参数：ARES 0-Token 饱和门控默认开启（本地显著双优或极小组合饱和时跳过 R1 LLM）")
+    ap.add_argument("--ares-skip-llm", action="store_true", default=False,
+                    help="可选开启 ARES 0-Token 饱和门控（默认关闭，确保每个算例均执行完整 LLM 闭环）")
     ap.add_argument("--no-ares-skip-llm", action="store_true",
-                    help="显式关闭 ARES 0-Token 饱和门控，强制全部算例进入 LLM 阶段（消融/深度探索用）")
+                    help="兼容参数：显式关闭 ARES 0-Token 饱和门控（现已为默认行为）")
     ap.add_argument("--llm-samples", type=int, default=1,
                     help="init/refine 轮 Best-of-N 采样次数（默认 1；配合 1s 预筛仅验证最优候选）")
     ap.add_argument("--experience-db", default=None,
@@ -104,6 +104,8 @@ def main() -> None:
     ap.add_argument("--eda-timeout", type=int, default=120, help="单次 Yosys/仿真超时秒数")
     ap.add_argument("--eval-mode", default=None, choices=["full_sta", "demo"],
                     help="综合与评估口径：full_sta=完整面积(含dfflibmap寄存器)+ABC Liberty STA(ps，全项目默认) / demo=历史简化口径")
+    ap.add_argument("--score-mode", default="weighted", choices=["strict", "weighted"],
+                    help="候选接受判定规则：weighted=按 0.5*面积降幅+0.3*延时降幅 综合分高即接受(默认) / strict=硬红线(面积严格降且延时<=基线)")
     ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径（默认 experiments/abc_delay/constraints.constr）")
     ap.add_argument("--csv-path", default="", help="自定义台账 CSV 路径（full_sta 默认写 experiments/results_sta.csv，demo 默认写 experiments/results.csv）")
     ap.add_argument("--exp-tag", default="sta_main", help="实验标签（写入对应口径台账 CSV）")
@@ -196,6 +198,7 @@ def main() -> None:
             "skill_mode": args.skill_mode,
             "record_csv": not args.no_csv,
             "eval_mode": eval_mode,
+            "score_mode": args.score_mode,
             "constr_path": constr_path,
             "csv_path": csv_path,
             "start_time": time.time(),

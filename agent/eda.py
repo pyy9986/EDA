@@ -756,6 +756,28 @@ def check_equivalence(
 
 
 NEAR_BEST_DEPTH_MARGIN = 6
+WEIGHTED_MAX_REGRESSION = 0.15
+
+
+def ppa_weighted_score(
+    area: float,
+    delay_ps: float | None,
+    base_area: float,
+    base_delay_ps: float | None,
+    *,
+    depth: int | None = None,
+    base_depth: int | None = None,
+    eval_mode: str = "full_sta",
+) -> float:
+    """Course-aligned composite PPA gain: 0.5 * area_gain + 0.3 * timing_gain."""
+    area_gain = (base_area - area) / base_area if base_area > 0 else 0.0
+    if eval_mode == "full_sta" and delay_ps is not None and base_delay_ps is not None and base_delay_ps > 0:
+        timing_gain = (base_delay_ps - delay_ps) / base_delay_ps
+    elif depth is not None and base_depth is not None and base_depth > 0:
+        timing_gain = (base_depth - depth) / base_depth
+    else:
+        timing_gain = 0.0
+    return 0.5 * area_gain + 0.3 * timing_gain
 
 
 def is_better_candidate(
@@ -770,13 +792,43 @@ def is_better_candidate(
     cand_delay_ps: float | None = None,
     best_delay_ps: float | None = None,
     base_delay_ps: float | None = None,
+    score_mode: str = "strict",
 ) -> tuple[bool, str]:
-    """Check whether a verified candidate beats the current best while obeying timing guardrail.
+    """Check whether a verified candidate beats the current best.
 
-    In `full_sta` mode, the timing guardrail is ABC Liberty `delay_ps <= base_delay_ps`
-    (with 0.5/0.3 area-vs-delay trade among already-legal improvements).
-    In legacy `demo` mode, the guardrail is `ltp <= base_depth`.
+    In `score_mode="weighted"` under `full_sta`, maximizes the course-aligned
+    composite score `0.5 * area_gain + 0.3 * delay_gain` over baseline (accepting
+    strictly positive score improvements within a bounded +-15% single-metric
+    regression rail).
+    In `score_mode="strict"` (legacy default), enforces hard `delay_ps <= base_delay_ps`
+    and `area < base_area` guardrails with a 0.5/0.3 area-vs-delay trade rule.
     """
+    if (
+        score_mode == "weighted"
+        and eval_mode == "full_sta"
+        and cand_delay_ps is not None
+        and base_delay_ps is not None
+        and base_area is not None
+        and base_area > 0
+        and base_delay_ps > 0
+    ):
+        if cand_area > base_area * (1.0 + WEIGHTED_MAX_REGRESSION) + 1e-6:
+            return False, f"area_exceeds_weighted_rail ({cand_area:.3f} > {base_area * (1.0 + WEIGHTED_MAX_REGRESSION):.3f})"
+        if cand_delay_ps > base_delay_ps * (1.0 + WEIGHTED_MAX_REGRESSION) + 1e-6:
+            return False, f"delay_exceeds_weighted_rail ({cand_delay_ps:.2f} > {base_delay_ps * (1.0 + WEIGHTED_MAX_REGRESSION):.2f} ps)"
+        cand_score = ppa_weighted_score(
+            cand_area, cand_delay_ps, base_area, base_delay_ps, eval_mode="full_sta"
+        )
+        ref_delay = best_delay_ps if best_delay_ps is not None else base_delay_ps
+        best_score = ppa_weighted_score(
+            best_area, ref_delay, base_area, base_delay_ps, eval_mode="full_sta"
+        )
+        if cand_score <= 1e-6:
+            return False, f"weighted_score_not_positive ({cand_score * 100:+.2f})"
+        if cand_score > max(0.0, best_score) + 1e-6:
+            return True, f"weighted_score_improved ({best_score * 100:+.2f}->{cand_score * 100:+.2f})"
+        return False, f"weighted_score_no_gain ({cand_score * 100:+.2f} <= {best_score * 100:+.2f})"
+
     if eval_mode == "full_sta" and cand_delay_ps is not None and base_delay_ps is not None:
         if cand_delay_ps > base_delay_ps + 1e-6:
             return False, f"delay_exceeds_baseline ({cand_delay_ps:.2f} > {base_delay_ps:.2f} ps)"
@@ -788,8 +840,8 @@ def is_better_candidate(
                     best_area >= base_area - 1e-6 and best_delay_ps >= base_delay_ps - 1e-6
                 )
                 if best_already_improved and best_delay_ps + 1e-6 < cand_delay_ps <= base_delay_ps + 1e-6:
-                    area_drop_pct = (best_area - cand_area) / best_area if best_area > 0 else 0.0
-                    delay_inc_pct = (cand_delay_ps - best_delay_ps) / max(1.0, best_delay_ps)
+                    area_drop_pct = (best_area - cand_area) / base_area if base_area > 0 else 0.0
+                    delay_inc_pct = (cand_delay_ps - best_delay_ps) / max(1.0, base_delay_ps)
                     if not (area_drop_pct > 0.6 * delay_inc_pct):
                         return False, "delay_regression_outweighs_area_gain"
             return True, "area_improved"
@@ -836,17 +888,21 @@ def is_near_best_candidate(
     base_delay_ps: float | None = None,
     near_best_delay_ps: float | None = None,
     delay_margin_ratio: float = 0.20,
+    score_mode: str = "strict",
 ) -> tuple[bool, str]:
     """Check whether a verified candidate merits Pareto caching for targeted timing/depth fix."""
     if eval_mode == "full_sta" and cand_delay_ps is not None and base_delay_ps is not None:
-        # Allow a slightly wider rescue window (up to +30% delay) when the candidate
-        # brings a substantial >=3% area cut over current best, so Mini Cross-Layer
-        # Rescue can pull high-value architectural rewrites back under base_delay_ps.
         eff_margin = delay_margin_ratio
         if cand_area <= best_area * 0.97:
             eff_margin = max(eff_margin, 0.30)
-        if cand_delay_ps <= base_delay_ps + 1e-6 or cand_delay_ps > base_delay_ps * (1.0 + eff_margin):
-            return False, "delay_out_of_near_window"
+        if score_mode == "weighted":
+            eff_margin = max(eff_margin, 0.35)
+            min_over = base_delay_ps * (1.0 + WEIGHTED_MAX_REGRESSION)
+            if cand_delay_ps <= min_over + 1e-6 or cand_delay_ps > base_delay_ps * (1.0 + eff_margin):
+                return False, "delay_out_of_near_window"
+        else:
+            if cand_delay_ps <= base_delay_ps + 1e-6 or cand_delay_ps > base_delay_ps * (1.0 + eff_margin):
+                return False, "delay_out_of_near_window"
         if cand_area >= best_area * 0.995:
             return False, "area_not_better_enough"
         if near_best_area is None or near_best_delay_ps is None:

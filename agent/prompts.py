@@ -170,8 +170,16 @@ def _is_full_sta(state: dict[str, Any]) -> bool:
     return str(state.get("eval_mode", "demo") or "demo") == "full_sta"
 
 
+def _is_weighted_score(state: dict[str, Any]) -> bool:
+    return str(state.get("score_mode", "strict") or "strict") == "weighted"
+
+
 def _timing_rail(state: dict[str, Any]) -> str:
-    return "delay_ps <= 基线" if _is_full_sta(state) else "ltp <= 基线"
+    if _is_full_sta(state):
+        if _is_weighted_score(state):
+            return "最大化加权分 0.5*面积降幅% + 0.3*延时降幅%（单项回退上限 <= +15%）"
+        return "delay_ps <= 基线"
+    return "ltp <= 基线"
 
 
 def _compact_prompt_enabled() -> bool:
@@ -190,8 +198,14 @@ def _bare_prompt_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
-def _full_sta_note() -> str:
+def _full_sta_note(weighted: bool = False) -> str:
     if _compact_prompt_enabled():
+        if weighted:
+            return (
+                "### 完整面积与 ABC Liberty STA 提示（full_sta 加权模式）\n"
+                "- 完整面积含 `dfflibmap` 寄存器；目标为最大化 `0.5×面积降幅% + 0.3×delay_ps降幅%`（单项不超基线 +15%，`ltp` 仅参考）。\n"
+                "- 优先挖掘高性价比结构重构：并行前缀/进位树解耦迟到信号、流水线重定时/预加前移、共享比较与减法、旧状态单次译码与高扇出/慢复合门拆分；综合已 `synth -flatten`，勿靠子模块层级控映射。"
+            )
         return (
             "### 完整面积与 ABC Liberty STA 约束（full_sta）\n"
             "- 完整面积含 `dfflibmap` 寄存器；时序硬红线为 `delay_ps <= 基线`（`ltp` 仅参考）。\n"
@@ -270,7 +284,7 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
     else:
         base_hints = SEQ_HINTS if ctype == "seq" else COMB_HINTS
     if state.get("strategy") == "langgraph_v1":
-        return base_hints + ("\n\n" + _full_sta_note() if is_full_sta else "")
+        return base_hints + ("\n\n" + _full_sta_note(_is_weighted_score(state)) if is_full_sta else "")
 
     tags = state.get("archetype_tags") or []
     sections = [base_hints]
@@ -305,7 +319,7 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
         if a_hints:
             text += "\n\n### 历史失败反模式警示（务必避开）\n" + "\n".join(f"- {a}" for a in a_hints)
     if is_full_sta:
-        text += "\n\n" + _full_sta_note()
+        text += "\n\n" + _full_sta_note(_is_weighted_score(state))
     return text
 
 
@@ -451,6 +465,14 @@ def format_history_summary(
 
 def _timing_guardrail_text(state: dict[str, Any]) -> str:
     if _is_full_sta(state):
+        if _is_weighted_score(state):
+            return (
+                "**综合得分目标（full_sta 加权模式）**：严格对齐评测公式 `S_opt = 0.5*S_area + 0.3*S_delay + ...`，"
+                "核心目标是**最大化综合加权收益 `0.5 × 完整面积降幅% + 0.3 × ABC静态延时(delay_ps)降幅%`**"
+                "（其中完整面积含 `dfflibmap` 寄存器，`delay_ps` 约束为 `INV_X1 / 10 fF / WireLoad=none`，`ltp` 仅作参考）。\n"
+                "- **双赢优先，允许高性价比权衡**：同时降低面积与 `delay_ps` 最佳；若某架构改写能换取大幅延时或面积突破"
+                "（例如用 2%~8% 面积换 20%~50% 延时下降，或用 1%~5% 延时换 8%~15% 面积下降），只要加权总分显著高于当前最优且单项不超基线 +15% 均可接受。"
+            )
         return (
             "**时序硬红线（full_sta）**：综合后 ABC Liberty 静态时序 `delay_ps` **严禁大于基线**"
             "（`delay_ps <= 基线`；统一约束 `INV_X1` / `10 fF` / `WireLoad=none`；"
@@ -465,6 +487,11 @@ def _timing_guardrail_text(state: dict[str, Any]) -> str:
 
 def _plan_redline_text(state: dict[str, Any]) -> str:
     if _is_full_sta(state):
+        if _is_weighted_score(state):
+            return (
+                "核对等价性红线（如 `<` vs `<=`、复位与使能保持、阻塞赋值展开顺序），"
+                "并估算本次改写对综合加权分 `0.5×面积降幅% + 0.3×延时降幅%` 的净贡献"
+            )
         return (
             "核对等价性红线（如 `<` vs `<=`、复位与使能保持、阻塞赋值展开顺序、`delay_ps <= 基线`）"
         )

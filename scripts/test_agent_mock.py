@@ -1052,9 +1052,25 @@ def test_scenarios() -> None:
             95.0, 10, 100.0, 10, None, None,
             eval_mode="full_sta", cand_delay_ps=630.0, base_delay_ps=500.0, near_best_delay_ps=None,
         )[0] is True  # +26% delay accepted into rescue window when area cut >= 3%
-        assert graph._ares_skip_llm_enabled({}) is True
+        assert graph._ares_skip_llm_enabled({}) is False
         assert graph._ares_skip_llm_enabled({"ares_skip_llm": False}) is False
         assert graph._ares_skip_llm_enabled({"ares_skip_llm": True}) is True
+        # Weighted score_mode assertions (0.5 * area_gain + 0.3 * delay_gain, +-15% rail)
+        assert eda.is_better_candidate(
+            96.0, 10, 100.0, 10, 10, base_area=100.0,
+            eval_mode="full_sta", cand_delay_ps=500.5, best_delay_ps=500.0, base_delay_ps=500.0,
+            score_mode="weighted",
+        )[0] is True  # +4% area / -0.1% delay -> positive weighted gain
+        assert eda.is_better_candidate(
+            105.0, 10, 100.0, 10, 10, base_area=100.0,
+            eval_mode="full_sta", cand_delay_ps=300.0, best_delay_ps=500.0, base_delay_ps=500.0,
+            score_mode="weighted",
+        )[0] is True  # -5% area / +40% delay -> positive weighted gain
+        assert eda.is_better_candidate(
+            85.0, 10, 100.0, 10, 10, base_area=100.0,
+            eval_mode="full_sta", cand_delay_ps=600.0, best_delay_ps=500.0, base_delay_ps=500.0,
+            score_mode="weighted",
+        )[0] is False  # +20% delay exceeds +15% weighted rail
         print("[PASS] full_sta_pipeline: 综合/分类/护栏/Prompt/独立台账/Step1-3回归全部通过！")
 
     print("\n========================================================")

@@ -917,6 +917,19 @@ class PrefixBuilder:
             step *= 2
         return g, p
 
+    def kogge_stone_and_prefix(self, bits: list[Any]) -> list[Any]:
+        """Low-fanout (<=2) Kogge-Stone inclusive AND-prefix network."""
+        n = len(bits)
+        cur = list(bits)
+        step = 1
+        while step < n:
+            nxt = list(cur)
+            for i in range(step, n):
+                nxt[i] = self.AND(cur[i], cur[i - step])
+            cur = nxt
+            step *= 2
+        return cur
+
     def add_bk(
         self,
         a_bits: list[Any],
@@ -928,8 +941,13 @@ class PrefixBuilder:
         w = out_width or max(len(a_bits), len(b_bits))
         a = _pad_unsigned(a_bits, w)
         b = _pad_unsigned(b_bits, w)
-        if all(bit == "0" for bit in b) and cin == "0":
-            return a, ["0"] * w, ["0"] * w
+        if all(bit == "0" for bit in b):
+            if cin == "0":
+                return a, ["0"] * w, ["0"] * w
+            p_and = self.kogge_stone_and_prefix(a)
+            carries = [self.AND(cin, p_and[i]) for i in range(w)]
+            sums = [self.XOR(a[i], cin if i == 0 else carries[i - 1]) for i in range(w)]
+            return sums, carries, p_and
         p0 = [self.XOR(a[i], b[i]) for i in range(w)]
         g0 = [self.AND(a[i], b[i]) for i in range(w)]
         g_init = list(g0)
@@ -946,12 +964,17 @@ class PrefixBuilder:
         cin: Any = "0",
         out_width: int | None = None,
     ):
-        """Kogge-Stone variant of add() with max fanout 2."""
+        """Kogge-Stone variant of add() with max fanout 2 and late-carry incrementer path."""
         w = out_width or max(len(a_bits), len(b_bits))
         a = _pad_unsigned(a_bits, w)
         b = _pad_unsigned(b_bits, w)
-        if all(bit == "0" for bit in b) and cin == "0":
-            return a, ["0"] * w, ["0"] * w
+        if all(bit == "0" for bit in b):
+            if cin == "0":
+                return a, ["0"] * w, ["0"] * w
+            p_and = self.kogge_stone_and_prefix(a)
+            carries = [self.AND(cin, p_and[i]) for i in range(w)]
+            sums = [self.XOR(a[i], cin if i == 0 else carries[i - 1]) for i in range(w)]
+            return sums, carries, p_and
         p0 = [self.XOR(a[i], b[i]) for i in range(w)]
         g0 = [self.AND(a[i], b[i]) for i in range(w)]
         g_init = list(g0)
@@ -1662,20 +1685,27 @@ def apply_sklansky_arithmetic(doc: dict[str, Any], top: str, tree: str = "sklans
         if cell["type"] != "$add" or not _is_unsigned(cell):
             continue
         a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
-        if len(y) < 6 or any(bit in tainted for bit in a + b):
+        if len(y) < 6:
             continue
-        # Detect 1-bit incrementer: A + cin (where non-zero bits of B <= 1)
+        # Detect 1-bit incrementer: A + cin (where non-zero bits of B <= 1).
+        # The prefix AND tree depends only on the wide operand A, so we only
+        # require A to be 2-state untainted; the late-arriving 1-bit cin is
+        # gated only at the final XOR stage (verified downstream by equiv check).
         b_nonzero = [i for i, bit in enumerate(b) if bit != "0"]
         a_nonzero = [i for i, bit in enumerate(a) if bit != "0"]
         if len(b_nonzero) == 1 and b_nonzero[0] == 0 and len(a_nonzero) >= 6:
-            sums, _, _ = add_tree(a, ["0"] * len(y), cin=b[0], out_width=len(y))
-            pb.assign_bus(cname, sums, y)
-            changed = True
+            if not any(bit in tainted for bit in a):
+                sums, _, _ = add_tree(a, ["0"] * len(y), cin=b[0], out_width=len(y))
+                pb.assign_bus(cname, sums, y)
+                changed = True
             continue
         if len(a_nonzero) == 1 and a_nonzero[0] == 0 and len(b_nonzero) >= 6:
-            sums, _, _ = add_tree(b, ["0"] * len(y), cin=a[0], out_width=len(y))
-            pb.assign_bus(cname, sums, y)
-            changed = True
+            if not any(bit in tainted for bit in b):
+                sums, _, _ = add_tree(b, ["0"] * len(y), cin=a[0], out_width=len(y))
+                pb.assign_bus(cname, sums, y)
+                changed = True
+            continue
+        if any(bit in tainted for bit in a + b):
             continue
         # Detect cascaded adder: (x + y) + cin
         if len(b_nonzero) == 1 and b_nonzero[0] == 0:
@@ -1800,6 +1830,7 @@ def partition_2state_subcircuit(
 
 
 RTLIL_ARITH_RULES = [
+    "preadd-retime",
     "abs-diff-add-share",
     "addsub-mux-share",
     "hybrid-cmp-sub",
@@ -1808,7 +1839,6 @@ RTLIL_ARITH_RULES = [
     "sklansky-arith",
     "kogge-stone-arith",
     "cmp-sub-drop-sweep",
-    "preadd-retime",
 ]
 
 # Named + parameterised compare/subtract fusion variants all derive from one
@@ -2418,7 +2448,7 @@ def _record_non_winning_sinks(
         and base_delay_ps is not None
         and prof.get("delay_ps") is not None
         and float(prof["delay_ps"]) < float(base_delay_ps) - 1e-6
-        and float(prof["area"]) <= float(base_area) * 1.02
+        and float(prof["area"]) <= float(base_area) * 1.06
     ):
         tkey = _local_seed_key(cand_rtl)
         if not any(_local_seed_key(s["rtl"]) == tkey for s in timing_sink):
@@ -2517,6 +2547,7 @@ def _eval_and_accept(
     constr_path: str = "",
     base_delay_ps: float | None = None,
     prescreened: dict[str, Any] | None = None,
+    score_mode: str = "strict",
 ) -> tuple[bool, dict[str, Any]]:
     """Run PPA prescreen first; only invoke equivalence check if PPA beats current best."""
     ps = prescreened or _prescreen_candidate(
@@ -2543,10 +2574,11 @@ def _eval_and_accept(
         cand_delay_ps=prof.get("delay_ps"),
         best_delay_ps=best.get("delay_ps"),
         base_delay_ps=base_delay_ps,
+        score_mode=score_mode,
     )
-    # Hard acceptance red line: a candidate may never exceed the original
-    # baseline area, even on the best-so-far depth/delay-improvement path.
-    if better and base_area is not None and not (prof["area"] < base_area):
+    # Hard acceptance red line in strict mode: a candidate may never exceed the
+    # original baseline area, even on the best-so-far depth/delay-improvement path.
+    if score_mode != "weighted" and better and base_area is not None and not (prof["area"] < base_area):
         better = False
         reason = f"area_not_below_baseline ({prof['area']:.3f} >= {base_area:.3f})"
     if not better:
@@ -2580,6 +2612,18 @@ def _eval_and_accept(
             "status": f"EQUIV_{eq['status']}", "tokens": 0,
             "note": f"{label}: {eda.summarize_error_note('equiv', eq['summary'])}",
         }
+
+    if best.get("accepted") and (near_sink is not None or timing_sink is not None):
+        prev_prof = {
+            "area": best["area"],
+            "depth": best["depth"],
+            "delay_ps": best.get("delay_ps"),
+        }
+        prev_label = best["win_labels"][-1] if best.get("win_labels") else "prev_best"
+        _record_non_winning_sinks(
+            best["rtl"], prev_label, prev_prof, base_area, base_depth, eval_mode, base_delay_ps,
+            near_sink, timing_sink,
+        )
 
     best["rtl"] = cand_rtl
     best["area"] = prof["area"]
@@ -2622,6 +2666,7 @@ def run_local_cross_layer(
     base_area = float(base_prof["area"])
     base_depth = int(base_prof["depth"])
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     base_delay_ps = base_prof.get("delay_ps")
 
@@ -2661,6 +2706,7 @@ def run_local_cross_layer(
         eval_mode=eval_mode,
         constr_path=constr_path,
         base_delay_ps=base_delay_ps,
+        score_mode=score_mode,
     )
 
     def _log_retained_near_seed(entry: dict[str, Any], label: str) -> None:
@@ -2680,28 +2726,40 @@ def run_local_cross_layer(
     ablation = _local_ablation_flags()
 
     if local_mode in ("src", "full") and "no_src" not in ablation:
-        # Phase 1: Composable generic source-level rewrites
+        # Phase 1: Composable generic source-level rewrites.
+        # Try against best["rtl"]; if already modified by an earlier rule,
+        # also probe baseline_rtl so sibling source rules still seed Phase 4.
+        seen_src_keys = {_local_seed_key(baseline_rtl)}
         for label, rule_fn in SOURCE_RULES:
-            base_clean = _strip_comments(best["rtl"])
-            try:
-                cand = rule_fn(best["rtl"], top)
-            except Exception:
-                continue
-            if _strip_comments(cand) == base_clean:
-                continue
-            won, entry = _eval_and_accept(
-                cand, label, "local_src", near_sink=local_near_seeds,
-                timing_sink=local_timing_seeds, **common_kw
-            )
-            history.append(entry)
-            if won:
-                print(
-                    f"[agent] [{state.get('case_name', top)}] Local {label} WIN: "
-                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
-                    flush=True,
+            targets = [best["rtl"]]
+            if _local_seed_key(best["rtl"]) != _local_seed_key(baseline_rtl):
+                targets.append(baseline_rtl)
+            for t_idx, src_in in enumerate(targets):
+                base_clean = _strip_comments(src_in)
+                try:
+                    cand = rule_fn(src_in, top)
+                except Exception:
+                    continue
+                if _strip_comments(cand) == base_clean:
+                    continue
+                ckey = _local_seed_key(cand)
+                if ckey in seen_src_keys:
+                    continue
+                seen_src_keys.add(ckey)
+                eff_label = label if t_idx == 0 else f"{label}__base"
+                won, entry = _eval_and_accept(
+                    cand, eff_label, "local_src", near_sink=local_near_seeds,
+                    timing_sink=local_timing_seeds, **common_kw
                 )
-            else:
-                _log_retained_near_seed(entry, label)
+                history.append(entry)
+                if won:
+                    print(
+                        f"[agent] [{state.get('case_name', top)}] Local {eff_label} WIN: "
+                        f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                        flush=True,
+                    )
+                else:
+                    _log_retained_near_seed(entry, eff_label)
 
     elab_cache: dict[tuple[str, str | None], dict[str, Any] | None] = {}
     workers = _local_workers()
@@ -2746,8 +2804,9 @@ def run_local_cross_layer(
                 cand_delay_ps=prof.get("delay_ps"),
                 best_delay_ps=best.get("delay_ps"),
                 base_delay_ps=base_delay_ps,
+                score_mode=score_mode,
             )
-            if better and not (prof["area"] < base_area):
+            if score_mode != "weighted" and better and not (prof["area"] < base_area):
                 better = False
                 reason = f"area_not_below_baseline ({prof['area']:.3f} >= {base_area:.3f})"
             if not better:
@@ -2796,6 +2855,7 @@ def run_local_cross_layer(
     if local_mode in ("rtlil", "full"):
         # Phase 2 & 3: Word-level RTLIL arithmetic transforms
         cmp_sub_seed: str | None = None
+        prefix_arith_seed: str | None = None
         for mode in RTLIL_ARITH_RULES:
             if mode == "cmp-sub-drop-sweep" and "no_drop_sweep" in ablation:
                 continue
@@ -2847,92 +2907,109 @@ def run_local_cross_layer(
                 mode in ("hybrid-cmp-sub", "cmp-sub-all-sklansky")
                 or mode.startswith(_CMP_SUB_MODE_PREFIXES)
             )
+            is_prefix_arith = mode in ("sklansky-arith", "kogge-stone-arith", "brent-kung-arith")
             if is_cmp_sub_mode:
                 # Every compare/subtract fusion variant derives from the same
                 # pre-fusion snapshot so the deterministic portfolio is fair.
                 if cmp_sub_seed is None:
                     cmp_sub_seed = best["rtl"]
                 seed_for_mode = cmp_sub_seed
+            elif is_prefix_arith:
+                # Sibling prefix trees (Sklansky / Kogge-Stone) derive from the
+                # same word-level snapshot so an earlier winner does not erase
+                # $add/$sub cells before its sibling tree runs.
+                if prefix_arith_seed is None:
+                    prefix_arith_seed = best["rtl"]
+                seed_for_mode = prefix_arith_seed
             elab_opts = (
                 "opt -full"
                 if mode == "addsub-mux-share" and not _has_explicit_xz(seed_for_mode)
                 else None
             )
-            cached_doc = _get_cached_elab(seed_for_mode, opts=elab_opts)
-            if not cached_doc:
-                continue
-            with tempfile.TemporaryDirectory(prefix=f"rtlil_{mode}_") as td:
-                cand = _generate_arith_candidate(
-                    seed_for_mode, baseline_rtl, top, mode, td, pre_elab_doc=cached_doc
+            seed_candidates: list[tuple[str, str]] = [(mode, seed_for_mode)]
+            if (
+                is_prefix_arith
+                and score_mode == "weighted"
+                and _local_seed_key(seed_for_mode) != _local_seed_key(baseline_rtl)
+                and "preadd-retime" not in best["win_labels"]
+            ):
+                seed_candidates.append((f"{mode}__base", baseline_rtl))
+            for run_label, run_seed in seed_candidates:
+                cached_doc = _get_cached_elab(run_seed, opts=elab_opts)
+                if not cached_doc:
+                    continue
+                with tempfile.TemporaryDirectory(prefix=f"rtlil_{run_label}_") as td:
+                    cand = _generate_arith_candidate(
+                        run_seed, baseline_rtl, top, mode, td, pre_elab_doc=cached_doc
+                    )
+                    if not cand and mode == "preadd-retime":
+                        dff_opts = "opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean"
+                        dff_doc = _get_cached_elab(run_seed, opts=dff_opts)
+                        if dff_doc:
+                            cand = _generate_arith_candidate(
+                                run_seed, baseline_rtl, top, mode, td, pre_elab_doc=dff_doc
+                            )
+                if not cand:
+                    continue
+                won, entry = _eval_and_accept(
+                    cand, run_label, "local_rtlil", near_sink=local_near_seeds,
+                    timing_sink=local_timing_seeds, **common_kw
                 )
-                if not cand and mode == "preadd-retime":
-                    dff_opts = "opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean"
-                    dff_doc = _get_cached_elab(seed_for_mode, opts=dff_opts)
-                    if dff_doc:
-                        cand = _generate_arith_candidate(
-                            seed_for_mode, baseline_rtl, top, mode, td, pre_elab_doc=dff_doc
+                history.append(entry)
+                if won:
+                    print(
+                        f"[agent] [{state.get('case_name', top)}] Local {run_label} WIN: "
+                        f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                        flush=True,
+                    )
+                else:
+                    _log_retained_near_seed(entry, run_label)
+                if mode == "carry-fuse-bk" and run_label == mode:
+                    carry_area = entry.get("area")
+                    carry_depth = entry.get("depth")
+                    carry_delay = entry.get("delay_ps")
+                    near_overrun = (
+                        (
+                            eval_mode == "full_sta"
+                            and carry_delay is not None
+                            and base_delay_ps is not None
+                            and base_delay_ps < float(carry_delay) <= base_delay_ps * 1.20
                         )
-            if not cand:
-                continue
-            won, entry = _eval_and_accept(
-                cand, mode, "local_rtlil", near_sink=local_near_seeds,
-                timing_sink=local_timing_seeds, **common_kw
-            )
-            history.append(entry)
-            if won:
-                print(
-                    f"[agent] [{state.get('case_name', top)}] Local {mode} WIN: "
-                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
-                    flush=True,
-                )
-            else:
-                _log_retained_near_seed(entry, mode)
-            if mode == "carry-fuse-bk":
-                carry_area = entry.get("area")
-                carry_depth = entry.get("depth")
-                carry_delay = entry.get("delay_ps")
-                near_overrun = (
-                    (
-                        eval_mode == "full_sta"
-                        and carry_delay is not None
-                        and base_delay_ps is not None
-                        and base_delay_ps < float(carry_delay) <= base_delay_ps * 1.20
+                        or (
+                            eval_mode != "full_sta"
+                            and carry_depth is not None
+                            and base_depth < int(carry_depth) <= base_depth + 6
+                        )
                     )
-                    or (
-                        eval_mode != "full_sta"
-                        and carry_depth is not None
-                        and base_depth < int(carry_depth) <= base_depth + 6
-                    )
-                )
-                if (
-                    carry_area is not None
-                    and float(carry_area) < base_area
-                    and near_overrun
-                ):
-                    # Carry fusion helped area but left a small depth overrun:
-                    # selectively retry with a low-fanout Brent-Kung prefix tree.
-                    for variant_mode, variant_label in (
-                        ("carry-fuse-bk-widest", "carry-fuse-bk-widest"),
-                        ("carry-fuse-bk-all12", "carry-fuse-bk-all12"),
+                    if (
+                        carry_area is not None
+                        and float(carry_area) < base_area
+                        and near_overrun
                     ):
-                        with tempfile.TemporaryDirectory(prefix=f"rtlil_{variant_mode}_") as td:
-                            vcand = _generate_arith_candidate(
-                                seed_for_mode, baseline_rtl, top, variant_mode, td,
-                                pre_elab_doc=cached_doc,
+                        # Carry fusion helped area but left a small depth overrun:
+                        # selectively retry with a low-fanout Brent-Kung prefix tree.
+                        for variant_mode, variant_label in (
+                            ("carry-fuse-bk-widest", "carry-fuse-bk-widest"),
+                            ("carry-fuse-bk-all12", "carry-fuse-bk-all12"),
+                        ):
+                            with tempfile.TemporaryDirectory(prefix=f"rtlil_{variant_mode}_") as td:
+                                vcand = _generate_arith_candidate(
+                                    run_seed, baseline_rtl, top, variant_mode, td,
+                                    pre_elab_doc=cached_doc,
+                                )
+                            if not vcand:
+                                continue
+                            vwon, ventry = _eval_and_accept(
+                                vcand, variant_label, "local_rtlil",
+                                timing_sink=local_timing_seeds, **common_kw
                             )
-                        if not vcand:
-                            continue
-                        vwon, ventry = _eval_and_accept(
-                            vcand, variant_label, "local_rtlil",
-                            timing_sink=local_timing_seeds, **common_kw
-                        )
-                        history.append(ventry)
-                        if vwon:
-                            print(
-                                f"[agent] [{state.get('case_name', top)}] Local {variant_label} WIN: "
-                                f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
-                                flush=True,
-                            )
+                            history.append(ventry)
+                            if vwon:
+                                print(
+                                    f"[agent] [{state.get('case_name', top)}] Local {variant_label} WIN: "
+                                    f"area={best['area']:.3f}, ltp={best['depth']} ({best['equiv_src']})",
+                                    flush=True,
+                                )
 
     # Phase 4: ABC refinement (both `abc` and `full` modes).  Seeds are the
     # deduplicated [current best, original baseline], the small timing-violating
@@ -2966,15 +3043,22 @@ def run_local_cross_layer(
             kind = seed["kind"]
             seed_recipes = recipes
             if kind == "near":
-                seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
+                if score_mode == "weighted":
+                    near_allowed = set(XSAFE_NEAR_SEED_RECIPES) | {
+                        "xsafe-abc-D1", "xsafe-simple-bal", "xsafe-gates-mfs", "xsafe-cmos-dch"
+                    }
+                    seed_recipes = [r for r in recipes if r[0] in near_allowed]
+                else:
+                    seed_recipes = [r for r in recipes if r[0] in XSAFE_NEAR_SEED_RECIPES]
             # Auxiliary seeds are pruned to bound wall-clock while preserving
             # baseline (always eligible) and timing seeds (prefix trees start
-            # slightly wider and often shrink 3-4% under CMOS4/MFS mapping).
-            prune_ratio = 1.04 if kind == "timing" else 1.01
+            # slightly wider and often shrink 4-6% under ABC/CMOS4/MFS mapping).
+            prune_ratio = 1.06 if kind == "timing" else 1.01
+            prune_ref = base_area if score_mode == "weighted" else float(best["area"])
             if (
                 kind not in ("best", "baseline")
                 and seed.get("area") is not None
-                and float(seed["area"]) > float(best["area"]) * prune_ratio
+                and float(seed["area"]) > prune_ref * prune_ratio
             ):
                 continue
 
@@ -3038,6 +3122,7 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
     work_dir = os.path.abspath(state["work_dir"])
     base_area = float(state["base_area"]) if state.get("base_area") is not None else None
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     base_delay_ps = state.get("base_delay_ps")
     best_delay_ps = state.get("best_delay_ps")
@@ -3069,10 +3154,11 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             cand_delay_ps=prof.get("delay_ps"),
             best_delay_ps=best_delay_ps,
             base_delay_ps=base_delay_ps,
+            score_mode=score_mode,
         )
         if not better:
             return None
-        if base_area is not None and not (prof["area"] < base_area):
+        if score_mode != "weighted" and base_area is not None and not (prof["area"] < base_area):
             return None
         return {
             "cand": cand, "rname": rname, "rdir": rdir, "cpath": cpath,
@@ -3245,6 +3331,7 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
     cur_area = float(state.get("candidate_area", state.get("best_area", 0.0)))
     cur_depth = int(state.get("candidate_depth", state.get("best_depth", base_depth)))
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     base_delay_ps = state.get("base_delay_ps")
     cur_delay_ps = state.get("candidate_delay_ps", state.get("best_delay_ps", base_delay_ps))
@@ -3257,6 +3344,8 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
     ]
     if _mini_rescue_enabled():
         recipes.extend([
+            ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
+            ("xsafe-simple-bal", recipe_map["xsafe-simple-bal"]),
             ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
             ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
         ])
@@ -3291,10 +3380,13 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
                 cand_delay_ps=prof.get("delay_ps"),
                 best_delay_ps=cur_delay_ps,
                 base_delay_ps=base_delay_ps,
+                score_mode=score_mode,
             )
             if not better:
                 continue
-            if (
+            if score_mode == "weighted":
+                timing_safe = True
+            elif (
                 eval_mode == "full_sta"
                 and cur_delay_ps is not None
                 and base_delay_ps is not None

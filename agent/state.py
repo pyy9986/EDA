@@ -46,6 +46,7 @@ class OptState(TypedDict, total=False):
     post_abc_rescued: bool
     record_csv: bool
     eval_mode: str              # "full_sta" | "demo"
+    score_mode: str             # "strict" | "weighted"
     constr_path: str
     csv_path: str
 

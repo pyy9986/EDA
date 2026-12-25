@@ -102,6 +102,7 @@ def build_case_report(state: dict[str, Any]) -> str:
     opt_depth = int(state.get("best_depth", base_depth))
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
     is_full_sta = eval_mode == "full_sta"
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     base_delay_ps = state.get("base_delay_ps")
     opt_delay_ps = state.get("best_delay_ps") if state.get("best_delay_ps") is not None else base_delay_ps
     area_delta = _pct(base_area, opt_area)
@@ -111,6 +112,7 @@ def build_case_report(state: dict[str, Any]) -> str:
         if (is_full_sta and base_delay_ps is not None and opt_delay_ps is not None)
         else 0.0
     )
+    weighted_gain = 0.5 * (-area_delta) + 0.3 * (-delay_delta if is_full_sta else -depth_delta)
 
     accepted = bool(state.get("accepted", False))
     best_round = int(state.get("best_round", 0))
@@ -173,6 +175,9 @@ def build_case_report(state: dict[str, Any]) -> str:
         if base_delay_ps is not None and opt_delay_ps is not None:
             metric_rows.append(
                 f"| ABC 静态时序延时 (ps, 估算) | {float(base_delay_ps):.2f} | {float(opt_delay_ps):.2f} | {delay_delta:+.2f}% |"
+            )
+            metric_rows.append(
+                f"| 综合加权收益 (`0.5×面积降% + 0.3×延时降%`) | 0.00 | {weighted_gain:+.2f} | `score_mode={score_mode}` |"
             )
         metric_rows.append(f"| 逻辑深度 (`ltp`, 仅作参考) | {base_depth} | {opt_depth} | {depth_delta:+.2f}% |")
     else:

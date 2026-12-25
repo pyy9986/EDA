@@ -99,10 +99,10 @@ def _ares_fast_stop_enabled() -> bool:
 
 
 def _ares_skip_llm_enabled(state: OptState) -> bool:
-    """ARES zero-token saturation gate: skip R1 LLM when local already strong/saturated."""
+    """Optional ARES zero-token saturation gate (default False so every case runs LLM)."""
     if "ares_skip_llm" in state and state.get("ares_skip_llm") is not None:
         return bool(state["ares_skip_llm"])
-    return _env_flag("OPTI_ARES_SKIP_LLM", True)
+    return _env_flag("OPTI_ARES_SKIP_LLM", False)
 
 
 def _effective_llm_samples(state: OptState) -> int:
@@ -140,6 +140,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
 
     _log(f"[{state.get('case_name', top)}] Analyze baseline ({top}) ...")
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     prof = eda.synthesize_and_profile(
         baseline_path,
@@ -195,6 +196,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         _log(f"[{state.get('case_name', top)}] Running 0-token local cross-layer opt (mode={local_mode}) ...")
         loc_state = dict(state)
         loc_state["eval_mode"] = eval_mode
+        loc_state["score_mode"] = score_mode
         loc_state["constr_path"] = constr_path
         loc = local_opt.run_local_cross_layer(
             state=loc_state,
@@ -235,7 +237,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
                 delay_gain = (float(prof["delay_ps"]) - float(best_delay_ps)) / float(prof["delay_ps"])
             else:
                 delay_gain = (prof["depth"] - best_depth) / prof["depth"] if prof["depth"] > 0 else 0.0
-            if prof["circuit_type"] == "comb" and prof["area"] < 60.0 and not accepted:
+            if prof["circuit_type"] == "comb" and prof["area"] < 60.0 and (accepted or score_mode != "weighted"):
                 model_name = f"local-{local_mode}"
                 stop_reason = "ares_skip_small_comb_saturated"
                 _log(f"[{state.get('case_name', top)}] ARES skip LLM ({stop_reason}, 0 tokens)")
@@ -249,6 +251,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
 
     return {
         "eval_mode": eval_mode,
+        "score_mode": score_mode,
         "constr_path": constr_path,
         "top": top,
         "tb_file": tb_file,
@@ -404,6 +407,8 @@ def _portfolio_rank(
     *,
     eval_mode: str = "demo",
     base_delay_ps: float | None = None,
+    base_area: float | None = None,
+    score_mode: str = "strict",
 ) -> tuple[Any, ...]:
     """Lower tuple is better."""
     if item["verified_ok"]:
@@ -411,6 +416,13 @@ def _portfolio_rank(
         depth = int(item["depth"])
         d_ps = item.get("delay_ps")
         if eval_mode == "full_sta" and d_ps is not None and base_delay_ps is not None:
+            if score_mode == "weighted" and base_area and base_area > 0:
+                w = eda.ppa_weighted_score(area, float(d_ps), base_area, base_delay_ps, eval_mode="full_sta")
+                in_rail = (
+                    area <= base_area * (1.0 + eda.WEIGHTED_MAX_REGRESSION) + 1e-6
+                    and float(d_ps) <= base_delay_ps * (1.0 + eda.WEIGHTED_MAX_REGRESSION) + 1e-6
+                )
+                return (0 if in_rail else 1, -w, area, float(d_ps))
             if float(d_ps) <= base_delay_ps + 1e-6:
                 return (0, area, float(d_ps))
             if float(d_ps) <= base_delay_ps * 1.20:
@@ -452,6 +464,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
     base_depth = int(state.get("base_depth", 0))
     base_area = float(state.get("base_area", 0.0))
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     base_delay_ps = state.get("base_delay_ps")
 
@@ -663,6 +676,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             int(state.get("best_depth", base_depth)), base_depth, base_area=base_area,
             eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
             best_delay_ps=state.get("best_delay_ps"), base_delay_ps=base_delay_ps,
+            score_mode=score_mode,
         )
         is_near, near_reason = eda.is_near_best_candidate(
             prof["area"], prof["depth"], float(state.get("best_area", base_area)), base_depth,
@@ -670,6 +684,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
             int(state.get("near_best_depth")) if state.get("near_best_rtl") else None,
             eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
             base_delay_ps=base_delay_ps, near_best_delay_ps=state.get("near_best_delay_ps"),
+            score_mode=score_mode,
         )
         if not is_better and not is_near:
             _log(
@@ -764,6 +779,7 @@ def _run_portfolio_optimize(state: OptState, cfg: dict[str, Any]) -> dict[str, A
         key=lambda it: _portfolio_rank(
             it, base_depth, both_equiv_fail=both_equiv_fail,
             eval_mode=eval_mode, base_delay_ps=base_delay_ps,
+            base_area=base_area, score_mode=score_mode,
         ),
     )
     winner = ranked[0]
@@ -844,6 +860,7 @@ def _run_best_of_n_optimize(
     best_area = float(state.get("best_area", base_area))
     best_depth = int(state.get("best_depth", base_depth))
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     base_delay_ps = state.get("base_delay_ps")
     best_delay_ps = state.get("best_delay_ps")
@@ -973,6 +990,7 @@ def _run_best_of_n_optimize(
             prof["area"], prof["depth"], best_area, best_depth, base_depth, base_area=base_area,
             eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
             best_delay_ps=best_delay_ps, base_delay_ps=base_delay_ps,
+            score_mode=score_mode,
         )
         is_near, n_reason = eda.is_near_best_candidate(
             prof["area"], prof["depth"], best_area, base_depth,
@@ -980,6 +998,7 @@ def _run_best_of_n_optimize(
             int(state.get("near_best_depth")) if state.get("near_best_rtl") else None,
             eval_mode=eval_mode, cand_delay_ps=prof.get("delay_ps"),
             base_delay_ps=base_delay_ps, near_best_delay_ps=state.get("near_best_delay_ps"),
+            score_mode=score_mode,
         )
         samples.append({
             "idx": s_idx, "stag": stag, "raw": raw_text, "code": code, "cand_path": cand_path,
@@ -1360,6 +1379,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
 
     # 3.2 Yosys synthesis + PPA profiling
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     constr_path = str(state.get("constr_path", "") or "")
     prof = eda.synthesize_and_profile(
         state["candidate_path"],
@@ -1383,6 +1403,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
             cand_delay_ps=prof.get("delay_ps"),
             best_delay_ps=state.get("best_delay_ps"),
             base_delay_ps=state.get("base_delay_ps"),
+            score_mode=score_mode,
         )
         is_near, _ = eda.is_near_best_candidate(
             prof["area"], prof["depth"],
@@ -1393,6 +1414,7 @@ def verify_node(state: OptState) -> dict[str, Any]:
             cand_delay_ps=prof.get("delay_ps"),
             base_delay_ps=state.get("base_delay_ps"),
             near_best_delay_ps=state.get("near_best_delay_ps"),
+            score_mode=score_mode,
         )
         if not is_better and not is_near:
             _log(
@@ -1524,6 +1546,7 @@ def evaluate_node(
     base_area = float(state["base_area"])
     base_depth = int(state["base_depth"])
     eval_mode = str(state.get("eval_mode", "demo") or "demo")
+    score_mode = str(state.get("score_mode", "strict") or "strict")
     base_delay_ps = state.get("base_delay_ps")
 
     near_best_rtl = state.get("near_best_rtl", "")
@@ -1559,6 +1582,7 @@ def evaluate_node(
             cand_delay_ps=cand_delay_ps,
             best_delay_ps=best_delay_ps,
             base_delay_ps=base_delay_ps,
+            score_mode=score_mode,
         )
         if better:
             prev_best_area = best_area
@@ -1670,6 +1694,7 @@ def evaluate_node(
                     cand_delay_ps=cand_delay_ps,
                     base_delay_ps=base_delay_ps,
                     near_best_delay_ps=near_best_delay_ps if near_best_rtl else None,
+                    score_mode=score_mode,
                 )
                 if is_near:
                     near_best_rtl = state["candidate_rtl"]
