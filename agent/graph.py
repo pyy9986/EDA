@@ -126,6 +126,29 @@ def _pending_stall_skill_escalation(state: OptState) -> bool:
     )
 
 
+def _compute_unresolved_hints(hints: list[str], win_labels: list[str]) -> list[str]:
+    """Drop structural bottleneck hints already resolved by 0-token cross-layer wins."""
+    if not hints or not win_labels:
+        return list(hints)
+    wins = set(win_labels)
+    out: list[str] = []
+    for h in hints:
+        if h == "pipelined_multi_op_add" and ({"preadd-retime", "pipeline-enable-sink"} & wins):
+            continue
+        if h == "redundant_ctrl_or_wide_reg" and (
+            {"src-drop-or-flag", "src-drop-neg-msb", "src-combo"} & wins
+        ):
+            continue
+        if (
+            h == "mutex_addsub_zero_check"
+            and ({"comm-arith-cse", "zero-sum-detect"} & wins)
+            and any(w.startswith("cmp-sub-") or w == "hybrid-cmp-sub" for w in wins)
+        ):
+            continue
+        out.append(h)
+    return out
+
+
 def analyze_node(state: OptState) -> dict[str, Any]:
     """Node 1: Synthesize baseline RTL, extract compact circuit profile, initialize Best-so-far."""
     baseline_path = os.path.abspath(state["baseline_path"])
@@ -192,6 +215,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
     stop_reason = ""
 
     local_mode = state.get("local_mode", "none")
+    unresolved_hints = list(cls.get("structural_hints") or [])
     if local_mode in ("src", "rtlil", "abc", "full"):
         _log(f"[{state.get('case_name', top)}] Running 0-token local cross-layer opt (mode={local_mode}) ...")
         loc_state = dict(state)
@@ -207,6 +231,10 @@ def analyze_node(state: OptState) -> dict[str, Any]:
             local_mode=local_mode,
         )
         history.extend(loc.get("history", []))
+        win_labels = list(loc.get("win_labels") or [])
+        unresolved_hints = _compute_unresolved_hints(
+            list(cls.get("structural_hints") or []), win_labels
+        )
         if loc.get("accepted"):
             best_rtl = loc["rtl"]
             best_area = float(loc["area"])
@@ -266,7 +294,7 @@ def analyze_node(state: OptState) -> dict[str, Any]:
         "archetype_tags": cls["tags"],
         "archetype_reasons": cls["reasons"],
         "archetype_summary": cls["summary"],
-        "structural_hints": list(cls.get("structural_hints") or []),
+        "structural_hints": unresolved_hints,
         "model_name": model_name,
         "round_idx": 0 if int(state.get("max_rounds", 3)) <= 0 else 1,
         "repair_idx": 0,
@@ -509,6 +537,13 @@ def _has_microarch_potential(prof: dict[str, Any], state: dict[str, Any]) -> boo
         )
         if raw_w >= max(0.0, best_w - 0.10):
             return True
+        # Require substantive area or delay drop if raw weighted score lags best by >0.10
+        if (
+            cand_area < base_area * 0.96
+            or float(cand_delay) < float(base_delay) * 0.92
+        ) and raw_w >= best_w - 0.12:
+            return True
+        return False
     return False
 
 
@@ -1387,8 +1422,29 @@ def verify_node(state: OptState) -> dict[str, Any]:
             "tokens": call_tok,
             "note": short_note,
         })
+        r0_strong_skip_repair = False
+        if (
+            str(state.get("score_mode", "strict") or "strict") == "weighted"
+            and str(state.get("eval_mode", "demo") or "demo") == "full_sta"
+            and bool(state.get("accepted"))
+            and int(state.get("best_round", -1)) == 0
+            and stage in ("equiv", "synthesis")
+            and float(state.get("base_area", 0.0) or 0.0) > 0.0
+            and state.get("base_delay_ps") is not None
+            and state.get("best_delay_ps") is not None
+        ):
+            r0_w = eda.ppa_weighted_score(
+                float(state["best_area"]),
+                float(state["best_delay_ps"]),
+                float(state["base_area"]),
+                float(state["base_delay_ps"]),
+                eval_mode="full_sta",
+            )
+            if r0_w >= 0.08:
+                r0_strong_skip_repair = True
         can_repair = (
             stage != "llm_error"
+            and not r0_strong_skip_repair
             and rep_idx < max_repairs
             and int(state.get("total_tokens", 0)) < max_tokens
         )
@@ -2023,13 +2079,27 @@ def evaluate_node(
         else 0.0
     )
     has_struct_hints = bool(state.get("structural_hints"))
+    high_leverage_hints = bool(
+        set(state.get("structural_hints") or [])
+        & {"serial_arith_into_acc", "iter_multi_twos_comp"}
+    )
     if score_mode == "weighted" and eval_mode == "full_sta":
-        # In weighted mode keep room for LLM microarchitecture exploration unless
-        # the local engine already achieved a very strong composite gain (W >= +16).
+        # Tiered saturation gate: keep R2 only when substantial unresolved
+        # microarchitecture upside remains. Always runs real R1 LLM.
         local_significant = (
             best_round == 0
             and accepted
-            and local_weighted >= 0.16
+            and local_weighted >= 0.12
+        )
+        local_saturated = (
+            best_round == 0
+            and accepted
+            and local_weighted >= 0.08
+            and not high_leverage_hints
+        )
+        llm_breakthrough = (
+            made_new_best
+            and local_weighted >= 0.06
         )
     else:
         local_significant = (
@@ -2037,12 +2107,14 @@ def evaluate_node(
             and accepted
             and (base_area_gain >= 0.015 or base_delay_gain >= 0.10 or local_weighted >= 0.02)
         )
+        local_saturated = False
+        llm_breakthrough = False
     allow_r2_struct = (
         score_mode == "weighted"
         and eval_mode == "full_sta"
         and has_struct_hints
-        and local_weighted < 0.16
-        and total_tokens < 16000
+        and local_weighted < 0.08
+        and total_tokens < 12000
         and max_rounds > 1
     )
     r1_benign = (
@@ -2067,8 +2139,12 @@ def evaluate_node(
     )
     pending_stall_skill = _pending_stall_skill_escalation(state)
     if _ares_fast_stop_enabled() and r_idx == 1 and r1_no_near:
-        if local_significant and r1_benign:
+        if llm_breakthrough:
+            r1_stop_reason = "r1_early_stop_llm_breakthrough"
+        elif local_significant and r1_benign:
             r1_stop_reason = "r1_early_stop_local_significant"
+        elif local_saturated and r1_benign:
+            r1_stop_reason = "r1_early_stop_local_saturated"
         elif small_comb_saturated:
             r1_stop_reason = "r1_early_stop_small_comb_saturated"
         elif r1_zero_gain and not pending_stall_skill and not allow_r2_struct:

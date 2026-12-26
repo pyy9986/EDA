@@ -224,7 +224,10 @@ _STRUCTURAL_HINT_GUIDANCE: dict[str, str] = {
         "若存在 `a+b`、`a-b`、`b-a`、`a>b` 再进累加器，可折叠为单受控加减器："
         "`d = {1'b0, a} + (op_sub ? {1'b1, ~b} : {1'b0, b}) + op_sub; neg = op_sub & d[W]; mag = d ^ {(W+1){neg}};`"
         "**切勿单独生成 `term = mag + neg; acc <= acc + term;`（会多一级串联加法器！）**，"
-        "请直接把 `+ neg` 折入累加器：`acc_next = (first ? 0 : acc) + {pad, mag} + neg;`（单级加法完成，省面积又降延时）。"
+        "请直接把 `+ neg` 折入累加器：`acc_next = (first ? 0 : acc) + {pad, mag} + neg;`（单级加法完成）；"
+        "若含 `2^k` 深度缓冲计数器，可将 `< 2^k` 化简为 `!cnt[k]`、`> 0` 化简为 `|cnt`、互斥增减合并为 `if (wr ^ rd) cnt <= wr ? cnt+1 : cnt-1`"
+        "（**不要**用 `cnt[k]` 替代 `== 2^k`，以免不可达状态破坏归纳等价），模 `2^m` 计数器可省去冗余满值清零分支。"
+        "后端会自动叠加 `carry-fuse-prefix-bk` 与 ABC9 精修。"
     ),
     "blocking_mem_with_xz": (
         "**阻塞赋值存储控制(含'x)**：展开为旧状态单次译码 + 共享指针 `±1` + 精确写使能，"
@@ -475,6 +478,29 @@ def format_history_summary(
         if r_num >= 1:
             scoped.append(item)
     if not scoped:
+        # Collapse verbose R0 local search rows into one compact summary line.
+        local_only = [
+            it for it in history
+            if str(it.get("mode", "")).startswith("local_")
+        ]
+        if len(local_only) > 2:
+            wins = [
+                it for it in local_only
+                if "NEW BEST" in str(it.get("note", "")) or it.get("status") == "PASS"
+            ]
+            best_loc = wins[-1] if wins else local_only[-1]
+            a_val = best_loc.get("area")
+            d_val = best_loc.get("delay_ps")
+            pct = (
+                f" ({(float(a_val) - float(base_area)) / float(base_area) * 100.0:+.1f}%)"
+                if a_val is not None and base_area and base_area > 0 else ""
+            )
+            dp = f", delay={float(d_val):.2f}ps" if d_val is not None else ""
+            return (
+                f"- R0 (local_summary, {len(local_only)} tries): "
+                f"area={f'{float(a_val):.3f}µm²' if a_val is not None else 'N/A'}{pct}{dp}, "
+                f"ltp={best_loc.get('depth', '?')} — {str(best_loc.get('note', ''))[:100]}"
+            )
         scoped = list(history)
     classified: list[tuple[dict[str, Any], str, float | None, float | None]] = []
     slot_counts = {slot: 0 for slot in _FAIL_SLOTS}

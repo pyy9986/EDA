@@ -261,8 +261,18 @@ def specialize_const_mux_submod(source: str, top: str) -> str:
     return rewritten.rstrip() + "\n\n" + "\n".join(helper_defs[h] for h in sorted(needed_helpers)) + "\n"
 
 
+def _inline_or_prefix_expr(word: str, w: int) -> str:
+    """Build a compact inline `{|word[w-2:0], ..., word[0], 1'b0}` OR-prefix expression."""
+    terms: list[str] = []
+    for k in range(w - 2, 0, -1):
+        terms.append(f"(|{word}[{k}:0])")
+    terms.append(f"{word}[0]")
+    terms.append("1'b0")
+    return "{" + ", ".join(terms) + "}"
+
+
 def conditional_negate_chain(source: str, top: str) -> str:
-    """Replace `assign dst = cond ? ~x + 1 : x;` with a mux-free XOR carry-prefix chain."""
+    """Replace `cond ? ~x + 1 : x` (and reverse polarity) with mux-free OR-prefix XOR."""
     clean = _strip_comments(source)
     orig_ports = _parse_orig_port_shapes(clean, top)
     known_widths: dict[str, int] = {}
@@ -279,12 +289,13 @@ def conditional_negate_chain(source: str, top: str) -> str:
             if re.fullmatch(IDENT, nm):
                 known_widths[nm] = w_val
 
-    # Exact pattern requiring explicit `~word`
-    pattern = re.compile(
-        rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*~\s*({IDENT})\s*\+\s*(?:\d+'[bdh]0*1|'d1|'b1|1)\s*:\s*\3\s*;"
+    one_lit = r"(?:\d+'[bdh]0*1|'d1|'b1|1)"
+    # 1) Continuous assign, forward polarity: `assign dst = cond ? ~x + 1 : x;`
+    pat_fwd = re.compile(
+        rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*~\s*({IDENT})\s*\+\s*{one_lit}\s*:\s*\3\s*;"
     )
 
-    def _rewrite(m: re.Match[str]) -> str:
+    def _rw_fwd(m: re.Match[str]) -> str:
         dst, cond, word = m.group(1), m.group(2).strip(), m.group(3)
         if word not in known_widths or known_widths[word] < 2:
             return m.group(0)
@@ -297,7 +308,64 @@ def conditional_negate_chain(source: str, top: str) -> str:
             f"assign {dst} = {word} ^ ({{{w}{{({cond})}}}} & {orp});"
         )
 
-    return pattern.sub(_rewrite, clean)
+    out = pat_fwd.sub(_rw_fwd, clean)
+
+    # 2) Continuous assign, reverse polarity: `assign dst = cond ? x : ~x + 1;`
+    pat_rev = re.compile(
+        rf"\bassign\s+({IDENT})\s*=\s*([^;?]+?)\s*\?\s*({IDENT})\s*:\s*\(?\s*~\s*\3\s*\+\s*{one_lit}\s*\)?\s*;"
+    )
+
+    def _rw_rev(m: re.Match[str]) -> str:
+        dst, cond, word = m.group(1), m.group(2).strip(), m.group(3)
+        if word not in known_widths or known_widths[word] < 2:
+            return m.group(0)
+        w = known_widths[word]
+        orp = f"_opt_orp_{dst}"
+        return (
+            f"wire [{w - 1}:0] {orp};\n"
+            f"assign {orp}[0] = 1'b0;\n"
+            f"assign {orp}[{w - 1}:1] = {orp}[{w - 2}:0] | {word}[{w - 2}:0];\n"
+            f"assign {dst} = {word} ^ ({{{w}{{~({cond})}}}} & {orp});"
+        )
+
+    out = pat_rev.sub(_rw_rev, out)
+    return out
+
+
+def conditional_negate_nba_rev(source: str, top: str) -> str:
+    """Replace clocked NBA `dst <= (cond) ? x : (~x + 1);` with inline OR-prefix XOR."""
+    clean = _strip_comments(source)
+    orig_ports = _parse_orig_port_shapes(clean, top)
+    known_widths: dict[str, int] = {}
+    for pname, (_d, shape, _s) in orig_ports.items():
+        m = re.fullmatch(r"\[(\d+):0\]", shape)
+        if m:
+            known_widths[pname] = int(m.group(1)) + 1
+    for shape, decl_names in re.findall(
+        r"\b(?:wire|reg|logic)\s+(?:signed\s+)?\[(\d+):0\]\s+([^;]+);", clean
+    ):
+        w_val = int(shape) + 1
+        for item in decl_names.split(","):
+            nm = item.strip()
+            if re.fullmatch(IDENT, nm):
+                known_widths[nm] = w_val
+
+    one_lit = r"(?:\d+'[bdh]0*1|'d1|'b1|1)"
+    pat_nba_rev = re.compile(
+        rf"\b({IDENT})\s*<=\s*\(?\s*([^;?]+?)\s*\)?\s*\?\s*({IDENT})\s*:\s*\(?\s*~\s*\3\s*\+\s*{one_lit}\s*\)?\s*;"
+    )
+
+    def _rw_nba_rev(m: re.Match[str]) -> str:
+        dst, cond, word = m.group(1), m.group(2).strip(), m.group(3)
+        if word not in known_widths or known_widths[word] < 2 or known_widths[word] > 16:
+            return m.group(0)
+        if dst in known_widths and known_widths[dst] != known_widths[word]:
+            return m.group(0)
+        w = known_widths[word]
+        orp_expr = _inline_or_prefix_expr(word, w)
+        return f"{dst} <= {word} ^ ({{{w}{{~({cond})}}}} & {orp_expr});"
+
+    return pat_nba_rev.sub(_rw_nba_rev, clean)
 
 
 def natural_counter_wrap(source: str, top: str) -> str:
@@ -701,11 +769,50 @@ def drop_neg_sign_ext_msb(source: str, top: str) -> str:
     return out
 
 
+def narrow_sign_ext_msb_add(source: str, top: str) -> str:
+    """Narrow `{co, sum} = {1'b0, x} + r;` when `r` is already `{|lo, lo}`."""
+    del top
+    code = _strip_comments(source)
+    out = code
+    for m in list(
+        re.finditer(
+            rf"\bwire\s*\[\s*(\d+)\s*:\s*0\s*\]\s*({IDENT})\s*=\s*"
+            rf"\{{\s*\|\s*({IDENT})\s*,\s*\3\s*\}}\s*;",
+            code,
+        )
+    ):
+        msb = int(m.group(1))
+        rname, lo_name = m.group(2), m.group(3)
+        add_pat = re.compile(
+            rf"\bassign\s*\{{\s*({IDENT})\s*,\s*({IDENT})\s*\}}\s*=\s*"
+            rf"\{{\s*1'b0\s*,\s*({IDENT})\s*\}}\s*\+\s*{re.escape(rname)}\s*;"
+        )
+
+        def _rw_add(mm: re.Match[str], _r=rname, _lo=lo_name, _msb=msb) -> str:
+            co_n, sum_n, x_n = mm.group(1), mm.group(2), mm.group(3)
+            cw = f"_opt_c_{_r}"
+            sw = f"_opt_s_{_r}"
+            if re.search(rf"\b{re.escape(cw)}\b", out) or re.search(rf"\b{re.escape(sw)}\b", out):
+                return mm.group(0)
+            return (
+                f"wire {cw};\n"
+                f"wire [{_msb - 1}:0] {sw};\n"
+                f"assign {{{cw}, {sw}}} = {{1'b0, {x_n}}} + {{1'b0, {_lo}}};\n"
+                f"assign {co_n} = (|{_lo}) & {cw};\n"
+                f"assign {sum_n} = {{(|{_lo}) ^ {cw}, {sw}}};"
+            )
+
+        out = add_pat.sub(_rw_add, out)
+    return out
+
+
 SOURCE_RULES = [
     ("src-drop-or-flag", drop_redundant_or_flag),
     ("src-drop-neg-msb", drop_neg_sign_ext_msb),
+    ("src-narrow-neg-add", narrow_sign_ext_msb_add),
     ("src-const-mux-spec", specialize_const_mux_submod),
     ("src-cond-negate", conditional_negate_chain),
+    ("src-cond-negate-nba", conditional_negate_nba_rev),
     ("src-counter-wrap", natural_counter_wrap),
     ("src-factor-enable", factor_common_enable),
     ("src-gate-acc", gate_accumulator_input),
@@ -1309,6 +1416,49 @@ class PrefixBuilder:
         g, p = self.kogge_stone_gp(g_init, p0)
         sums = [self.XOR(p0[i], cin if i == 0 else g[i - 1]) for i in range(w)]
         return sums, g, p
+
+
+def apply_comm_arith_cse(doc: dict[str, Any], top: str) -> bool:
+    """Canonicalize commutative unsigned $add/$eq/$ne and fold duplicate $mux/$add."""
+    mod = doc["modules"][top]
+    cells = mod.get("cells", {})
+    changed = False
+
+    def _bit_key(b: Any) -> tuple[int, Any]:
+        return (0, b) if isinstance(b, int) else (1, str(b))
+
+    def _vec_key(bits: list[Any]) -> tuple[tuple[int, Any], ...]:
+        return tuple(_bit_key(b) for b in bits)
+
+    pb = PrefixBuilder(mod)
+    for cname, cell in list(cells.items()):
+        if cell.get("type") == "$mux":
+            a = cell["connections"]["A"]
+            b = cell["connections"]["B"]
+            if a == b:
+                pb.assign_bus(cname, a, cell["connections"]["Y"])
+                changed = True
+
+    seen: dict[tuple[Any, ...], list[Any]] = {}
+    for cname in sorted(list(cells.keys())):
+        cell = cells.get(cname)
+        if not cell:
+            continue
+        ct = cell.get("type")
+        if ct not in ("$add", "$eq", "$ne") or not _is_unsigned(cell):
+            continue
+        a = _trim_unsigned(cell["connections"]["A"])
+        b = _trim_unsigned(cell["connections"]["B"])
+        y = cell["connections"]["Y"]
+        ka, kb = _vec_key(a), _vec_key(b)
+        pair = (ka, kb) if ka <= kb else (kb, ka)
+        key = (ct, pair, len(y))
+        if key in seen:
+            pb.assign_bus(cname, seen[key], y)
+            changed = True
+        else:
+            seen[key] = list(y)
+    return changed
 
 
 def apply_brent_kung_arithmetic(
@@ -2639,6 +2789,7 @@ def partition_2state_subcircuit(
 
 
 RTLIL_ARITH_RULES = [
+    "comm-arith-cse",
     "preadd-retime",
     "pipeline-enable-sink",
     "zero-sum-detect",
@@ -2650,6 +2801,8 @@ RTLIL_ARITH_RULES = [
     "cmp-sub-all-ks",
     "prefix-cmp-bk",
     "carry-fuse-bk",
+    "carry-fuse-prefix-bk",
+    "carry-fuse-prefix-ks",
     "sklansky-arith",
     "kogge-stone-arith",
     "brent-kung-arith",
@@ -2680,14 +2833,10 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         "techmap\nopt -fast\nabc -D 1 -g aig\nopt_clean",
     ),
     (
-        "xsafe-resyn2rs",
-        'techmap\nopt -fast\nabc -g aig -script "+strash; balance; rewrite -l; refactor -l; balance; rewrite -l; rewrite -z -l; balance; refactor -z -l; rewrite -z -l; balance; &get -n; &dch; &dc2; &put; balance"\nopt_clean',
-    ),
-    (
         "xsafe-depth-bal-rw",
         'techmap\nopt -fast\nabc -g aig -script "+strash; balance; rewrite -l; refactor -l; balance; rewrite -z -l; balance; refactor -z -l; balance"\nopt_clean',
     ),
-    # Technology/fanout-aware full_sta recipes (CMOS4 choice+amap, generic gate mfs2, ABC9 synch2)
+    # Technology/fanout-aware full_sta recipes (CMOS4 choice+amap, generic gate mfs2, delay-targeted map)
     (
         "xsafe-cmos-dch",
         'techmap\nopt -fast\nabc -g cmos4 -script "+strash; dc2; dch; amap"\nopt_clean',
@@ -2700,11 +2849,7 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         "xsafe-gates-bal-mfs",
         'techmap\nopt -fast\nabc -g gates -script "+strash; balance; rewrite -l; refactor -l; balance; dch; map; mfs2; cleanup"\nopt_clean',
     ),
-    (
-        "xsafe-synch2",
-        'techmap\nopt -fast\nabc -g aig -script "+strash; &get -n; &synch2; &put; balance"\nopt_clean',
-    ),
-    # Generic ABC9 & 4-LUT mfs2 synergy recipes (balanced LUT4, &syn3 delay+area, &fraig+&syn3+LUT4)
+    # Generic ABC9 & 4-LUT mfs2 synergy recipes
     (
         "xsafe-bal-lut4",
         'techmap\nopt -fast\nabc -lut 4 -script "+strash; balance; rewrite -l; refactor -l; balance; if -K 4; mfs2"\nopt_clean',
@@ -2721,29 +2866,33 @@ XSAFE_ABC_RECIPES: list[tuple[str, str]] = [
         "xsafe-syn3-dc2",
         'techmap\nopt -fast\nabc -g aig -script "+strash; &get -n; &syn3; &dc2; &put; balance"\nopt_clean',
     ),
-    # v11 ABC9 + LUT4 + MFS2 synergy recipes (verified across combinational & sequential suites)
     (
         "xsafe-syn3-dc2-mfs2",
         'techmap\nopt -fast\nabc -g gates -script "+strash; &get -n; &syn3; &dc2; &put; dch; map; mfs2; cleanup"\nopt_clean',
     ),
+    # v12 ABC9 LUT-MFS-Balance-Remap & syn4/gates closed-loop recipes
     (
-        "xsafe-fraig-syn3-dc2-gates",
-        'techmap\nopt -fast\nabc -g gates -script "+strash; &get -n; &fraig -x; &syn3; &dc2; &put; balance; map; mfs2; cleanup"\nopt_clean',
+        "xsafe-if4-mfs-b-if4",
+        'techmap\nopt -fast\nabc -lut 4 -script "+strash; &get -n; &fraig -x; &syn3; &dc2; &if -K 4; &mfs; &st; &b; &put; if -K 4; mfs2"\nopt_clean',
     ),
     (
-        "xsafe-synch2-lut4",
-        'techmap\nopt -fast\nabc -lut 4 -script "+strash; &get -n; &synch2; &put; if -K 4; mfs2"\nopt_clean',
+        "xsafe-lut4-mfs-gates",
+        'techmap\nopt -fast\nabc -g gates -script "+strash; &get -n; &fraig -x; &syn3; &dc2; &put; if -K 4; mfs2; st; balance; dch; map; mfs2; cleanup"\nopt_clean',
     ),
     (
-        "xsafe-fraig-syn3-synch2-lut4",
-        'techmap\nopt -fast\nabc -lut 4 -script "+strash; &get -n; &fraig -x; &syn3; &synch2; &put; if -K 4; mfs2"\nopt_clean',
+        "xsafe-if4-syn4-mfs2",
+        'techmap\nopt -fast\nabc -lut 4 -script "+strash; &get -n; &fraig -x; &syn4; &put; if -K 4; mfs2"\nopt_clean',
+    ),
+    (
+        "xsafe-gates-D600",
+        'techmap\nopt -fast\nabc -g gates -script "+strash; dch; map -D 600; mfs2; cleanup"\nopt_clean',
     ),
 ]
 
 XSAFE_STA_AWARE_RECIPES: tuple[str, ...] = (
     "xsafe-cmos-dch",
     "xsafe-gates-mfs",
-    "xsafe-synch2",
+    "xsafe-gates-D600",
 )
 
 XSAFE_LUT_SYN_RECIPES: tuple[str, ...] = (
@@ -2753,9 +2902,9 @@ XSAFE_LUT_SYN_RECIPES: tuple[str, ...] = (
     "xsafe-syn3-dc2",
     "xsafe-gates-bal-mfs",
     "xsafe-syn3-dc2-mfs2",
-    "xsafe-fraig-syn3-dc2-gates",
-    "xsafe-synch2-lut4",
-    "xsafe-fraig-syn3-synch2-lut4",
+    "xsafe-if4-mfs-b-if4",
+    "xsafe-lut4-mfs-gates",
+    "xsafe-if4-syn4-mfs2",
 )
 
 # Expensive optional recipes (kept out of the default list: zero wins and very
@@ -2765,34 +2914,27 @@ XSAFE_OPTIONAL_ABC_RECIPES: dict[str, str] = {
 }
 
 # A timing-violating local near seed only gets the cheap `xsafe-share`
-# (`opt -full; share -aggressive`) timing rescue.  The older four AIG recipes
-# produced zero public 0-token wins on near seeds and dominated the wall clock
-# (up to ~55 s for a single large candidate), so they were pruned from the
-# near-seed path; they remain in the full recipe list for best/timing seeds.
+# (`opt -full; share -aggressive`) timing rescue.
 XSAFE_NEAR_SEED_RECIPES: tuple[str, ...] = (
     "xsafe-share",
 )
 
 # Complementary Pass-2 polish recipes run once on the Phase-4 Pass-1 winner
-# (only when Pass 1 refreshed the best netlist).  Each recipe is cheap and
-# applied independently to the same winning netlist in a single parallel batch.
+# (only when Pass 1 refreshed the best netlist).
 XSAFE_PASS2_POLISH_RECIPES: tuple[str, ...] = (
-    "xsafe-level-aig",
     "xsafe-dc2-bal-rw",
-    "xsafe-resyn2rs",
-    "xsafe-simple-bal",
-    "xsafe-cmos-dch",
     "xsafe-depth-bal-rw",
-    "xsafe-bal-lut4",
-    "xsafe-syn3-lut4",
     "xsafe-gates-mfs",
+    "xsafe-gates-D600",
+    "xsafe-level-aig",
+    "xsafe-simple-bal",
     "xsafe-syn3-dc2-mfs2",
 )
 
 # Ultra-light Pass-3 polish (only triggered when Pass-2 improved `best`).
 XSAFE_PASS3_POLISH_RECIPES: tuple[str, ...] = (
     "xsafe-depth-bal-rw",
-    "xsafe-syn3-dc2-mfs2",
+    "xsafe-gates-D600",
     "xsafe-gates-mfs",
     "xsafe-dc2-bal-rw",
 )
@@ -2960,8 +3102,20 @@ def _generate_arith_candidate(
         changed = apply_cmp_sub_fusion(doc, top, mode=mode)
     elif mode == "abs-diff-add-share":
         changed = apply_abs_diff_add_share(doc, top)
+    elif mode == "comm-arith-cse":
+        changed = apply_comm_arith_cse(doc, top)
     elif mode == "carry-fuse-bk":
         changed = apply_carry_in_add_fusion(doc, top)
+    elif mode == "carry-fuse-prefix-bk":
+        c1 = apply_carry_in_add_fusion(doc, top)
+        if c1:
+            apply_sklansky_arithmetic(doc, top, tree="bk")
+        changed = c1
+    elif mode == "carry-fuse-prefix-ks":
+        c1 = apply_carry_in_add_fusion(doc, top)
+        if c1:
+            apply_sklansky_arithmetic(doc, top, tree="ks")
+        changed = c1
     elif mode == "carry-fuse-bk-widest":
         c1 = apply_carry_in_add_fusion(doc, top)
         c2 = apply_brent_kung_arithmetic(doc, top, variant="widest")
@@ -3367,7 +3521,7 @@ def _record_non_winning_sinks(
                 "label": label,
             })
             near_sink.sort(key=lambda s: (s["area"], float(s.get("delay_ps") or 0.0), s["label"]))
-            del near_sink[3:]
+            del near_sink[2:]
     if (
         timing_sink is not None
         and eval_mode == "full_sta"
@@ -3387,7 +3541,7 @@ def _record_non_winning_sinks(
                 "label": label,
             })
             timing_sink.sort(key=lambda s: (float(s.get("delay_ps") or 1e9), s["area"], s["label"]))
-            del timing_sink[3:]
+            del timing_sink[2:]
 
 
 def _prescreen_candidate(
@@ -4095,8 +4249,8 @@ def run_local_cross_layer(
         near_allowed = set(XSAFE_NEAR_SEED_RECIPES) | {
             "xsafe-abc-D1", "xsafe-simple-bal", "xsafe-gates-mfs", "xsafe-cmos-dch",
             "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
-            "xsafe-gates-bal-mfs", "xsafe-syn3-dc2-mfs2", "xsafe-fraig-syn3-dc2-gates",
-            "xsafe-synch2-lut4", "xsafe-fraig-syn3-synch2-lut4",
+            "xsafe-gates-bal-mfs", "xsafe-syn3-dc2-mfs2", "xsafe-if4-mfs-b-if4",
+            "xsafe-lut4-mfs-gates", "xsafe-if4-syn4-mfs2", "xsafe-gates-D600",
         }
         pass2_recipe_map = dict(XSAFE_ABC_RECIPES)
 
@@ -4317,7 +4471,7 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             ("xsafe-simple-bal", recipe_map["xsafe-simple-bal"]),
             ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
             ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
-            ("xsafe-synch2", recipe_map["xsafe-synch2"]),
+            ("xsafe-gates-D600", recipe_map["xsafe-gates-D600"]),
             ("xsafe-bal-lut4", recipe_map["xsafe-bal-lut4"]),
             ("xsafe-syn3-lut4", recipe_map["xsafe-syn3-lut4"]),
             ("xsafe-fraig-syn3-lut4", recipe_map["xsafe-fraig-syn3-lut4"]),
@@ -4325,21 +4479,19 @@ def rescue_near_best_with_abc(near_rtl: str, state: dict[str, Any]) -> dict[str,
             ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
             ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
             ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
-            ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
             ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
             ("xsafe-gates-bal-mfs", recipe_map["xsafe-gates-bal-mfs"]),
             ("xsafe-syn3-dc2-mfs2", recipe_map["xsafe-syn3-dc2-mfs2"]),
-            ("xsafe-fraig-syn3-dc2-gates", recipe_map["xsafe-fraig-syn3-dc2-gates"]),
-            ("xsafe-synch2-lut4", recipe_map["xsafe-synch2-lut4"]),
-            ("xsafe-fraig-syn3-synch2-lut4", recipe_map["xsafe-fraig-syn3-synch2-lut4"]),
+            ("xsafe-if4-mfs-b-if4", recipe_map["xsafe-if4-mfs-b-if4"]),
+            ("xsafe-lut4-mfs-gates", recipe_map["xsafe-lut4-mfs-gates"]),
+            ("xsafe-if4-syn4-mfs2", recipe_map["xsafe-if4-syn4-mfs2"]),
         ]
-        arith_modes = ("zero-sum-detect", "kogge-stone-arith", "bk-widest", "bk-all12")
+        arith_modes = ("zero-sum-detect", "carry-fuse-prefix-bk", "kogge-stone-arith", "bk-widest")
     else:
         target_recipes = [
             ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
             ("xsafe-level-aig", recipe_map["xsafe-level-aig"]),
             ("xsafe-depth-bal-rw", recipe_map["xsafe-depth-bal-rw"]),
-            ("xsafe-resyn2rs", recipe_map["xsafe-resyn2rs"]),
             ("xsafe-dc2-bal-rw", recipe_map["xsafe-dc2-bal-rw"]),
         ]
         arith_modes = ("bk-widest", "bk-all12")
@@ -4468,17 +4620,13 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
         recipes.extend([
             ("xsafe-abc-D1", recipe_map["xsafe-abc-D1"]),
             ("xsafe-simple-bal", recipe_map["xsafe-simple-bal"]),
-            ("xsafe-cmos-dch", recipe_map["xsafe-cmos-dch"]),
             ("xsafe-gates-mfs", recipe_map["xsafe-gates-mfs"]),
-            ("xsafe-bal-lut4", recipe_map["xsafe-bal-lut4"]),
-            ("xsafe-syn3-lut4", recipe_map["xsafe-syn3-lut4"]),
+            ("xsafe-gates-D600", recipe_map["xsafe-gates-D600"]),
             ("xsafe-fraig-syn3-lut4", recipe_map["xsafe-fraig-syn3-lut4"]),
-            ("xsafe-syn3-dc2", recipe_map["xsafe-syn3-dc2"]),
-            ("xsafe-gates-bal-mfs", recipe_map["xsafe-gates-bal-mfs"]),
             ("xsafe-syn3-dc2-mfs2", recipe_map["xsafe-syn3-dc2-mfs2"]),
-            ("xsafe-fraig-syn3-dc2-gates", recipe_map["xsafe-fraig-syn3-dc2-gates"]),
-            ("xsafe-synch2-lut4", recipe_map["xsafe-synch2-lut4"]),
-            ("xsafe-fraig-syn3-synch2-lut4", recipe_map["xsafe-fraig-syn3-synch2-lut4"]),
+            ("xsafe-if4-mfs-b-if4", recipe_map["xsafe-if4-mfs-b-if4"]),
+            ("xsafe-lut4-mfs-gates", recipe_map["xsafe-lut4-mfs-gates"]),
+            ("xsafe-if4-syn4-mfs2", recipe_map["xsafe-if4-syn4-mfs2"]),
         ])
     best_result: dict[str, Any] | None = None
     with tempfile.TemporaryDirectory(prefix="polish_prep_") as prep_dir:
@@ -4568,38 +4716,35 @@ def polish_best_with_xsafe_abc(rtl: str, state: dict[str, Any]) -> dict[str, Any
 
 
 _LLM_CROSS_LAYER_RECIPES: tuple[str, ...] = (
-    "xsafe-share",
-    "xsafe-abc-D1",
     "xsafe-simple-bal",
-    "xsafe-depth-bal-rw",
-    "xsafe-level-aig",
     "xsafe-gates-mfs",
-    "xsafe-bal-lut4",
-    "xsafe-syn3-lut4",
     "xsafe-fraig-syn3-lut4",
+    "xsafe-if4-mfs-b-if4",
+    "xsafe-lut4-mfs-gates",
+    "xsafe-dc2-bal-rw",
+    "xsafe-depth-bal-rw",
     "xsafe-syn3-dc2-mfs2",
-    "xsafe-synch2-lut4",
-    "xsafe-fraig-syn3-synch2-lut4",
 )
 
 _LLM_CROSS_LAYER_PASS2_RECIPES: tuple[str, ...] = (
-    "xsafe-level-aig",
     "xsafe-dc2-bal-rw",
-    "xsafe-simple-bal",
     "xsafe-depth-bal-rw",
     "xsafe-gates-mfs",
-    "xsafe-syn3-dc2-mfs2",
+    "xsafe-gates-D600",
+    "xsafe-simple-bal",
 )
 
 _LLM_CROSS_LAYER_RTLIL_MODES: tuple[str, ...] = (
+    "comm-arith-cse",
     "zero-sum-detect",
-    "prefix-cmp-bk",
     "carry-fuse-bk",
+    "carry-fuse-prefix-bk",
+    "carry-fuse-prefix-ks",
+    "prefix-cmp-bk",
+    "hybrid-cmp-sub",
+    "brent-kung-arith",
     "preadd-retime",
     "pipeline-enable-sink",
-    "hybrid-cmp-sub",
-    "kogge-stone-2op",
-    "brent-kung-arith",
 )
 
 

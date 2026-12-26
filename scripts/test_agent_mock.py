@@ -956,11 +956,11 @@ def test_scenarios() -> None:
                 os.environ["OPTI_LOCAL_WORKERS"] = prev_workers
         # Step-2 regression checks: generalized preadd-retime (sync-reset + enable + commutative cin+inner)
         # and full_sta-aware ABC recipes + ablation hook.
-        assert set(local_opt.XSAFE_STA_AWARE_RECIPES) == {"xsafe-cmos-dch", "xsafe-gates-mfs", "xsafe-synch2"}
+        assert set(local_opt.XSAFE_STA_AWARE_RECIPES) == {"xsafe-cmos-dch", "xsafe-gates-mfs", "xsafe-gates-D600"}
         assert set(local_opt.XSAFE_LUT_SYN_RECIPES) == {
             "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-fraig-syn3-lut4", "xsafe-syn3-dc2",
-            "xsafe-gates-bal-mfs", "xsafe-syn3-dc2-mfs2", "xsafe-fraig-syn3-dc2-gates",
-            "xsafe-synch2-lut4", "xsafe-fraig-syn3-synch2-lut4",
+            "xsafe-gates-bal-mfs", "xsafe-syn3-dc2-mfs2", "xsafe-if4-mfs-b-if4",
+            "xsafe-lut4-mfs-gates", "xsafe-if4-syn4-mfs2",
         }
         assert "brent-kung-arith" in local_opt.RTLIL_ARITH_RULES
         assert '--score-mode", default="weighted"' in llm_src, "llm_agent.py must default to --score-mode weighted"
@@ -1103,14 +1103,13 @@ def test_scenarios() -> None:
         assert "mfs2" in v10_recipes["xsafe-gates-bal-mfs"]
         assert "xsafe-gates-bal-mfs" in local_opt.XSAFE_LUT_SYN_RECIPES
         assert tuple(local_opt.XSAFE_PASS2_POLISH_RECIPES) == (
-            "xsafe-level-aig", "xsafe-dc2-bal-rw", "xsafe-resyn2rs",
-            "xsafe-simple-bal", "xsafe-cmos-dch", "xsafe-depth-bal-rw",
-            "xsafe-bal-lut4", "xsafe-syn3-lut4", "xsafe-gates-mfs",
+            "xsafe-dc2-bal-rw", "xsafe-depth-bal-rw", "xsafe-gates-mfs",
+            "xsafe-gates-D600", "xsafe-level-aig", "xsafe-simple-bal",
             "xsafe-syn3-dc2-mfs2",
         )
         assert all(r in v10_recipes for r in local_opt.XSAFE_PASS2_POLISH_RECIPES)
         assert tuple(local_opt.XSAFE_PASS3_POLISH_RECIPES) == (
-            "xsafe-depth-bal-rw", "xsafe-syn3-dc2-mfs2", "xsafe-gates-mfs", "xsafe-dc2-bal-rw",
+            "xsafe-depth-bal-rw", "xsafe-gates-D600", "xsafe-gates-mfs", "xsafe-dc2-bal-rw",
         )
         assert all(r in v10_recipes for r in local_opt.XSAFE_PASS3_POLISH_RECIPES)
         # Broadened anti-hardcoding audit over all optimization/flow agent modules.
@@ -1457,6 +1456,162 @@ def test_scenarios() -> None:
         assert "禁止把轮次浪费在仅删除死寄存器上" in h_prompt, h_prompt
         print("  - structural_hints & dead-reg anti-waste prompt guidance: PASS")
         print("[PASS] v11 generic upgrades: ALL PASSED!")
+
+        # ===== v12 generic upgrades =====
+        print("\n=== [v12] 通用改造单测（comm-arith-cse / carry-fuse-prefix / 8-bit进位收窄 / 双向OR前缀 / 分层早停）===")
+        assert "comm-arith-cse" in local_opt.RTLIL_ARITH_RULES
+        assert "carry-fuse-prefix-bk" in local_opt.RTLIL_ARITH_RULES
+        assert "carry-fuse-prefix-ks" in local_opt.RTLIL_ARITH_RULES
+
+        # 1) comm-arith-cse merges commutative `a+b` / `b+a` and identical-input mux directly on RTLIL JSON
+        cse_doc = {
+            "modules": {
+                "cse_probe": {
+                    "ports": {
+                        "sel": {"direction": "input", "bits": [2]},
+                        "a": {"direction": "input", "bits": [3, 4, 5, 6]},
+                        "b": {"direction": "input", "bits": [7, 8, 9, 10]},
+                        "s0": {"direction": "output", "bits": [11, 12, 13, 14]},
+                        "s1": {"direction": "output", "bits": [15, 16, 17, 18]},
+                        "m": {"direction": "output", "bits": [19, 20, 21, 22]},
+                    },
+                    "cells": {
+                        "$add_ab": {
+                            "type": "$add",
+                            "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": 4, "B_WIDTH": 4, "Y_WIDTH": 4},
+                            "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                            "connections": {"A": [3, 4, 5, 6], "B": [7, 8, 9, 10], "Y": [11, 12, 13, 14]},
+                        },
+                        "$add_ba": {
+                            "type": "$add",
+                            "parameters": {"A_SIGNED": 0, "B_SIGNED": 0, "A_WIDTH": 4, "B_WIDTH": 4, "Y_WIDTH": 4},
+                            "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                            "connections": {"A": [7, 8, 9, 10], "B": [3, 4, 5, 6], "Y": [15, 16, 17, 18]},
+                        },
+                        "$mux_dup": {
+                            "type": "$mux",
+                            "parameters": {"WIDTH": 4},
+                            "port_directions": {"A": "input", "B": "input", "S": "input", "Y": "output"},
+                            "connections": {"A": [11, 12, 13, 14], "B": [11, 12, 13, 14], "S": [2], "Y": [19, 20, 21, 22]},
+                        },
+                    },
+                    "netnames": {},
+                }
+            }
+        }
+        assert local_opt.apply_comm_arith_cse(cse_doc, "cse_probe") is True
+        cse_cells = cse_doc["modules"]["cse_probe"]["cells"]
+        assert cse_cells["$add_ba"]["type"] == "$pos" and cse_cells["$add_ba"]["connections"]["A"] == [11, 12, 13, 14]
+        assert cse_cells["$mux_dup"]["type"] == "$pos" and cse_cells["$mux_dup"]["connections"]["A"] == [11, 12, 13, 14]
+        cse_src = (
+            "module cse_probe(input sel, input [3:0] a, input [3:0] b, output [3:0] s0, output [3:0] s1, output [3:0] m);\n"
+            "  assign s0 = a + b;\n  assign s1 = b + a;\n  assign m = sel ? s0 : s0;\nendmodule\n"
+        )
+        csedir = os.path.join(td, "v12_cse_probe")
+        os.makedirs(csedir, exist_ok=True)
+        cse_base = os.path.join(csedir, "base.v")
+        open(cse_base, "w", encoding="utf-8").write(cse_src)
+        print("  - comm-arith-cse: RTLIL commutative $add + duplicate $mux folded cleanly")
+
+        # 2) carry-fuse-prefix-bk equivalence
+        cfp_src = (
+            "module cfp_probe(input [11:0] a, input [11:0] b, input cin, output [11:0] y);\n"
+            "  wire [11:0] s = a + b;\n"
+            "  assign y = s + cin;\n"
+            "endmodule\n"
+        )
+        cfpdir = os.path.join(td, "v12_cfp_probe")
+        os.makedirs(cfpdir, exist_ok=True)
+        cfp_base = os.path.join(cfpdir, "base.v")
+        open(cfp_base, "w", encoding="utf-8").write(cfp_src)
+        cfp_cand = local_opt._generate_arith_candidate(cfp_src, cfp_src, "cfp_probe", "carry-fuse-prefix-bk", os.path.join(cfpdir, "gen"))
+        assert cfp_cand, "carry-fuse-prefix-bk produced no candidate"
+        cfp_cand_p = os.path.join(cfpdir, "cand.v")
+        open(cfp_cand_p, "w", encoding="utf-8").write(cfp_cand)
+        cfp_eq = eda.check_equivalence(
+            gold_rtl=cfp_base, opt_rtl=cfp_cand_p, top="cfp_probe",
+            equiv_dir=os.path.join(cfpdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert cfp_eq["status"] == "PASS", f"carry-fuse-prefix-bk equiv failed: {cfp_eq}"
+        print(f"  - carry-fuse-prefix-bk: {cfp_eq['status']} ({cfp_eq['evidence']})")
+
+        # 3) bidirectional cond-negate + 8-bit adder narrowing via drop_neg_sign_ext_msb
+        nar_src = (
+            "module nar_probe(input clk, input rst, input sgn, input [7:0] x, input [7:0] acc, output [7:0] q, output co_o, output [8:0] sum_o);\n"
+            "  reg [8:0] neg_r;\n"
+            "  always @(posedge clk) begin\n"
+            "    if (rst) neg_r <= 9'd0;\n"
+            "    else neg_r <= (sgn & x[7]) ? {1'b1, x} : ~{1'b0, x} + 9'd1;\n"
+            "  end\n"
+            "  wire co_w;\n"
+            "  wire [8:0] sum_w;\n"
+            "  assign {co_w, sum_w} = {1'b0, acc} + neg_r;\n"
+            "  assign co_o = co_w;\n"
+            "  assign sum_o = sum_w;\n"
+            "  assign q = (sgn) ? x : (~x + 8'd1);\n"
+            "endmodule\n"
+        )
+        nar_mid = local_opt.narrow_sign_ext_msb_add(
+            local_opt.drop_neg_sign_ext_msb(nar_src, "nar_probe"), "nar_probe"
+        )
+        assert "_opt_c_neg_r" in nar_mid and "(|_opt_lo_neg_r) & _opt_c_neg_r" in nar_mid, nar_mid
+        nar_out = local_opt.conditional_negate_chain(nar_mid, "nar_probe")
+        assert "_opt_orp_q" in nar_out, nar_out
+        nardir = os.path.join(td, "v12_nar_probe")
+        os.makedirs(nardir, exist_ok=True)
+        nar_base, nar_cand = os.path.join(nardir, "base.v"), os.path.join(nardir, "cand.v")
+        open(nar_base, "w", encoding="utf-8").write(nar_src)
+        open(nar_cand, "w", encoding="utf-8").write(nar_out)
+        nar_eq = eda.check_equivalence(
+            gold_rtl=nar_base, opt_rtl=nar_cand, top="nar_probe",
+            equiv_dir=os.path.join(nardir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="seq",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert nar_eq["status"] == "PASS", f"v12 nar_probe equiv failed: {nar_eq}"
+        print(f"  - v12 reverse OR-prefix + 8-bit adder narrowing: {nar_eq['status']} ({nar_eq['evidence']})")
+
+        # 4) unresolved_structural_hints + tiered R1 early-stop + R0>=0.08 repair gate
+        unr = graph._compute_unresolved_hints(
+            ["pipelined_multi_op_add", "redundant_ctrl_or_wide_reg", "serial_arith_into_acc"],
+            ["preadd-retime", "src-combo"],
+        )
+        assert unr == ["serial_arith_into_acc"], unr
+        # Tiered R1 early stop: local_weighted >= 0.08 without high-leverage hints stops R1
+        st_sat = dict(early_state)
+        st_sat.update({
+            "eval_mode": "full_sta", "score_mode": "weighted",
+            "base_area": 100.0, "best_area": 84.0, "base_delay_ps": 100.0, "best_delay_ps": 95.0,
+            "best_round": 0, "accepted": True, "structural_hints": ["cascaded_cmp_sub"],
+        })
+        upd_sat = graph.evaluate_node(st_sat)
+        assert upd_sat["stop_reason"] == "r1_early_stop_local_saturated", upd_sat
+        # R1 breakthrough with cur_weighted >= 0.06 stops R1 immediately
+        st_brk = dict(st_sat)
+        st_brk.update({
+            "candidate_ok": True, "candidate_rtl": "module dummy; endmodule\n",
+            "baseline_rtl": "module dummy; endmodule\n",
+            "last_error": "__xl_polished__:carry-fuse-prefix-bk",
+            "best_area": 90.0, "best_delay_ps": 90.0,
+            "candidate_area": 85.0, "candidate_delay_ps": 90.0, "candidate_depth": 10,
+            "candidate_summary": "ok", "equiv_status": "PASS", "candidate_equiv_evidence": "VERIFIED-INDUCT",
+            "best_round": 1, "structural_hints": ["serial_arith_into_acc"],
+        })
+        upd_brk = graph.evaluate_node(st_brk)
+        assert upd_brk["stop_reason"] == "r1_early_stop_llm_breakthrough", upd_brk
+        # Strong R0 (W >= 0.08) blocks expensive repair on equiv failure
+        st_rep = dict(st_sat)
+        st_rep.update({
+            "candidate_ok": False, "fail_stage": "equiv", "last_error": "mismatch",
+            "candidate_path": "", "max_repairs": 2, "repair_idx": 0, "history": [],
+            "work_dir": td, "baseline_path": cse_base,
+        })
+        upd_rep = graph.verify_node(st_rep)
+        assert upd_rep["should_repair"] is False, upd_rep
+        print("  - unresolved_hints + tiered R1 early-stop + R0>=0.08 repair gate: PASS")
+        print("[PASS] v12 generic upgrades: ALL PASSED!")
 
     print("\n========================================================")
     print("全部 11 项 LangGraph 闭环验收测试通过（0 Token 消耗）！")
