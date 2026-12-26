@@ -221,7 +221,7 @@ _STRUCTURAL_HINT_GUIDANCE: dict[str, str] = {
     ),
     "serial_arith_into_acc": (
         "**串行算术入累加器**：**不要浪费轮次只删未读影子寄存器（Yosys 已自动裁剪），且严禁改动累加使能/空满门控条件！**"
-        "若存在 `a+b`、`a-b`、`b-a`、`a>b` 再进累加器，可折叠为单受控加减器："
+        "若存在 `a+b`、`a-b`、`b-a`、`a>b` 再进累加器，可折叠为单受控加减器（**此时无需再保留独立 `a>b` 比较器**）："
         "`d = {1'b0, a} + (op_sub ? {1'b1, ~b} : {1'b0, b}) + op_sub; neg = op_sub & d[W]; mag = d ^ {(W+1){neg}};`"
         "**切勿单独生成 `term = mag + neg; acc <= acc + term;`（会多一级串联加法器！）**，"
         "请直接把 `+ neg` 折入累加器：`acc_next = (first ? 0 : acc) + {pad, mag} + neg;`（单级加法完成）；"
@@ -372,6 +372,7 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
         )
 
     tags = state.get("archetype_tags") or []
+    hints_set = set(state.get("structural_hints") or [])
     sections = [base_hints]
     for tag in tags[:1 if _compact_prompt_enabled() else 2]:
         card = TACTICAL_CARDS.get(tag)
@@ -381,6 +382,16 @@ def format_tactical_hints(state: dict[str, Any]) -> str:
                 card_lines = [
                     ln for ln in card["card"].splitlines()
                     if not any(k in ln for k in ("历史 24/24", "29/29 个候选", "4/4 全部", "历史同类改写"))
+                    and not (
+                        tag == "C"
+                        and "serial_arith_into_acc" in hints_set
+                        and "单器融合" in ln
+                    )
+                    and not (
+                        tag == "B"
+                        and "serial_arith_into_acc" in hints_set
+                        and ("首拍清零下推" in ln or "保留显式的首拍旁路" in ln)
+                    )
                 ]
                 sections.append(f"### {card['title']}\n" + "\n".join(card_lines))
             else:

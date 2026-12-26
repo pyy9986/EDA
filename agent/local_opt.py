@@ -1732,51 +1732,90 @@ def apply_carry_in_add_fusion(doc: dict[str, Any], top: str) -> bool:
 
     pb = PrefixBuilder(mod)
     changed = False
+
+    def _match_cin_add(cell_obj: dict[str, Any]) -> tuple[list[Any], Any] | None:
+        ca = cell_obj["connections"]["A"]
+        cb = cell_obj["connections"]["B"]
+        for op_bits, cin_bits in ((ca, cb), (cb, ca)):
+            nz = [i for i, bit in enumerate(cin_bits) if bit != "0"]
+            if len(nz) == 1 and nz[0] == 0:
+                return list(op_bits), cin_bits[0]
+        return None
+
     for cname, cell in list(mod.get("cells", {}).items()):
         if cname not in mod["cells"] or cell.get("type") != "$add" or not _is_unsigned(cell):
             continue
         a, b, y = cell["connections"]["A"], cell["connections"]["B"], cell["connections"]["Y"]
         if len(y) < 6 or any(bit in tainted for bit in a + b + y):
             continue
-        cin_bit: Any = None
-        other: list[Any] | None = None
-        for op_bits, cin_bits in ((a, b), (b, a)):
-            nz = [i for i, bit in enumerate(cin_bits) if bit != "0"]
-            if len(nz) == 1 and nz[0] == 0:
-                cin_bit = cin_bits[0]
-                other = list(op_bits)
-                break
-        if cin_bit is None or other is None:
-            continue
-        inner_name = add_by_y.get(tuple(other))
-        if not inner_name or inner_name == cname or inner_name not in mod["cells"]:
-            continue
-        inner = mod["cells"][inner_name]
-        if inner.get("type") != "$add" or not _is_unsigned(inner):
-            continue
-        ia, ib = inner["connections"]["A"], inner["connections"]["B"]
-        iy = inner["connections"]["Y"]
         w_out = len(y)
-        if len(iy) != w_out or len(other) != w_out:
+        matched_direct = _match_cin_add(cell)
+        if matched_direct is not None:
+            other, cin_bit = matched_direct
+            inner_name = add_by_y.get(tuple(other))
+            if not inner_name or inner_name == cname or inner_name not in mod["cells"]:
+                continue
+            inner = mod["cells"][inner_name]
+            if inner.get("type") != "$add" or not _is_unsigned(inner):
+                continue
+            ia, ib = inner["connections"]["A"], inner["connections"]["B"]
+            iy = inner["connections"]["Y"]
+            if len(iy) != w_out or len(other) != w_out:
+                continue
+            if any(bit in tainted for bit in ia + ib + iy):
+                continue
+            a_ext = [cin_bit] + _pad_unsigned(ia, w_out)
+            b_ext = [cin_bit] + _pad_unsigned(ib, w_out)
+            y_ext = [pb.new_bit() for _ in range(w_out + 1)]
+            mod["cells"][f"$cadd_{next(pb.ids)}"] = {
+                "hide_name": 1,
+                "type": "$add",
+                "parameters": {
+                    "A_SIGNED": 0, "B_SIGNED": 0,
+                    "A_WIDTH": w_out + 1, "B_WIDTH": w_out + 1, "Y_WIDTH": w_out + 1,
+                },
+                "attributes": {},
+                "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                "connections": {"A": a_ext, "B": b_ext, "Y": y_ext},
+            }
+            pb.assign_bus(cname, y_ext[1 : w_out + 1], y)
+            changed = True
             continue
-        if any(bit in tainted for bit in ia + ib + iy):
-            continue
-        a_ext = [cin_bit] + _pad_unsigned(ia, w_out)
-        b_ext = [cin_bit] + _pad_unsigned(ib, w_out)
-        y_ext = [pb.new_bit() for _ in range(w_out + 1)]
-        mod["cells"][f"$cadd_{next(pb.ids)}"] = {
-            "hide_name": 1,
-            "type": "$add",
-            "parameters": {
-                "A_SIGNED": 0, "B_SIGNED": 0,
-                "A_WIDTH": w_out + 1, "B_WIDTH": w_out + 1, "Y_WIDTH": w_out + 1,
-            },
-            "attributes": {},
-            "port_directions": {"A": "input", "B": "input", "Y": "output"},
-            "connections": {"A": a_ext, "B": b_ext, "Y": y_ext},
-        }
-        pb.assign_bus(cname, y_ext[1 : w_out + 1], y)
-        changed = True
+
+        # Associative case mod 2^W: $add(X, $add(B, cin)) -> $add({cin, X}, {cin, B})[W:1]
+        for x_bits, sub_bits in ((a, b), (b, a)):
+            sub_trim = sub_bits[:w_out]
+            inner_name = add_by_y.get(tuple(sub_trim))
+            if not inner_name or inner_name == cname or inner_name not in mod["cells"]:
+                continue
+            inner = mod["cells"][inner_name]
+            if inner.get("type") != "$add" or not _is_unsigned(inner):
+                continue
+            sub_m = _match_cin_add(inner)
+            if sub_m is None:
+                continue
+            b_inner, cin_bit = sub_m
+            if len(inner["connections"]["Y"]) != w_out:
+                continue
+            if any(bit in tainted for bit in list(x_bits) + b_inner + [cin_bit]):
+                continue
+            a_ext = [cin_bit] + _pad_unsigned(list(x_bits), w_out)
+            b_ext = [cin_bit] + _pad_unsigned(b_inner, w_out)
+            y_ext = [pb.new_bit() for _ in range(w_out + 1)]
+            mod["cells"][f"$cadd_{next(pb.ids)}"] = {
+                "hide_name": 1,
+                "type": "$add",
+                "parameters": {
+                    "A_SIGNED": 0, "B_SIGNED": 0,
+                    "A_WIDTH": w_out + 1, "B_WIDTH": w_out + 1, "Y_WIDTH": w_out + 1,
+                },
+                "attributes": {},
+                "port_directions": {"A": "input", "B": "input", "Y": "output"},
+                "connections": {"A": a_ext, "B": b_ext, "Y": y_ext},
+            }
+            pb.assign_bus(cname, y_ext[1 : w_out + 1], y)
+            changed = True
+            break
     return changed
 
 

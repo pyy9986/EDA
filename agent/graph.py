@@ -512,14 +512,13 @@ def _has_microarch_potential(prof: dict[str, Any], state: dict[str, Any]) -> boo
         )
     ):
         return False
-    if best_seq > 0.0 and cand_seq < best_seq - 1e-6:
-        return True
-    if base_area > 0.0 and cand_area < base_area * 0.98:
-        return True
-    if best_area > 0.0 and cand_area < best_area * 0.99:
-        return True
-    if base_delay and cand_delay is not None and float(cand_delay) < float(base_delay) * 0.90:
-        return True
+    # Early reject: if no FF reduction and raw candidate blows up area past +15%, skip polish.
+    if (
+        (best_seq <= 0.0 or cand_seq >= best_seq - 1e-6)
+        and base_area > 0.0
+        and cand_area > base_area * 1.15
+    ):
+        return False
     if (
         str(state.get("score_mode", "strict") or "strict") == "weighted"
         and base_area > 0.0
@@ -535,6 +534,22 @@ def _has_microarch_potential(prof: dict[str, Any], state: dict[str, Any]) -> boo
             )
             if best_delay is not None else 0.0
         )
+        # Saturated gate: once R0/best already clears W >= +10%, only polish candidates
+        # that reduce FF area, beat best area by >=3%, or stay within 5 W-points of best.
+        if best_w >= 0.10:
+            if best_seq > 0.0 and cand_seq < best_seq - 1e-6:
+                return True
+            if best_area > 0.0 and cand_area < best_area * 0.97:
+                return True
+            return raw_w >= best_w - 0.05
+        if best_seq > 0.0 and cand_seq < best_seq - 1e-6:
+            return True
+        if base_area > 0.0 and cand_area < base_area * 0.98:
+            return True
+        if best_area > 0.0 and cand_area < best_area * 0.99:
+            return True
+        if float(cand_delay) < float(base_delay) * 0.90:
+            return True
         if raw_w >= max(0.0, best_w - 0.10):
             return True
         # Require substantive area or delay drop if raw weighted score lags best by >0.10
@@ -544,6 +559,14 @@ def _has_microarch_potential(prof: dict[str, Any], state: dict[str, Any]) -> boo
         ) and raw_w >= best_w - 0.12:
             return True
         return False
+    if best_seq > 0.0 and cand_seq < best_seq - 1e-6:
+        return True
+    if base_area > 0.0 and cand_area < base_area * 0.98:
+        return True
+    if best_area > 0.0 and cand_area < best_area * 0.99:
+        return True
+    if base_delay and cand_delay is not None and float(cand_delay) < float(base_delay) * 0.90:
+        return True
     return False
 
 

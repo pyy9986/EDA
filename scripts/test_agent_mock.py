@@ -1611,6 +1611,99 @@ def test_scenarios() -> None:
         upd_rep = graph.verify_node(st_rep)
         assert upd_rep["should_repair"] is False, upd_rep
         print("  - unresolved_hints + tiered R1 early-stop + R0>=0.08 repair gate: PASS")
+
+        # 5) Associative carry-in fusion: acc + ({3'b000, mag} + {11'b0, cin}) -> single fused add mod 2^W
+        acf_src = (
+            "module acf_probe(input [11:0] acc, input [8:0] mag, input cin, output [11:0] y);\n"
+            "  wire [11:0] t = {3'b000, mag} + {11'b0, cin};\n"
+            "  assign y = acc + t;\n"
+            "endmodule\n"
+        )
+        acfdir = os.path.join(td, "v12_acf_probe")
+        os.makedirs(acfdir, exist_ok=True)
+        acf_base = os.path.join(acfdir, "base.v")
+        open(acf_base, "w", encoding="utf-8").write(acf_src)
+        acf_doc = local_opt._elaborate_json(
+            acf_src, "acf_probe", os.path.join(acfdir, "elab"),
+            opts="opt_expr -keepdc\nopt_dff\nopt_merge\nopt_clean",
+        )
+        assert acf_doc is not None and local_opt.apply_carry_in_add_fusion(acf_doc, "acf_probe") is True
+        acf_json_p = os.path.join(acfdir, "cand.json")
+        acf_cand_p = os.path.join(acfdir, "cand.v")
+        with open(acf_json_p, "w", encoding="utf-8") as f:
+            json.dump(acf_doc, f)
+        acf_ok, acf_log = local_opt._run_yosys(
+            f"read_json {acf_json_p.replace(os.sep, '/')}\n"
+            f"write_verilog -noattr {acf_cand_p.replace(os.sep, '/')}",
+            os.path.join(acfdir, "emit"),
+            name="emit_acf",
+            timeout=45,
+        )
+        assert acf_ok and os.path.isfile(acf_cand_p), acf_log
+        acf_eq = eda.check_equivalence(
+            gold_rtl=acf_base, opt_rtl=acf_cand_p, top="acf_probe",
+            equiv_dir=os.path.join(acfdir, "equiv"), tb_file="",
+            equiv_tb_mode="auto", timeout=60, circuit_type="comb",
+            enable_formal=True, formal_timeout=10,
+        )
+        assert acf_eq["status"] == "PASS", f"associative carry-in fusion equiv failed: {acf_eq}"
+        print(f"  - associative carry-in fusion: {acf_eq['status']} ({acf_eq['evidence']})")
+
+        # 6) serial_arith_into_acc suppresses conflicting B/C card warnings in compact prompt
+        prev_cp2 = os.environ.get("OPTI_COMPACT_PROMPT")
+        prev_bp2 = os.environ.get("OPTI_BARE_PROMPT")
+        try:
+            os.environ["OPTI_COMPACT_PROMPT"] = "1"
+            os.environ["OPTI_BARE_PROMPT"] = "0"
+            bc_hint = prompts.format_tactical_hints({
+                "eval_mode": "full_sta",
+                "score_mode": "weighted",
+                "circuit_type": "seq",
+                "archetype_tags": ["B", "C"],
+                "structural_hints": ["mutex_addsub_zero_check", "serial_arith_into_acc"],
+                "baseline_rtl": "module dummy(input clk, output reg q); endmodule\n",
+                "strategy": "langgraph_sta",
+            })
+            assert "首拍清零下推" not in bc_hint and "保留显式的首拍旁路" not in bc_hint, bc_hint
+            assert "单器融合" not in bc_hint, bc_hint
+            assert "无需再保留独立" in bc_hint, bc_hint
+        finally:
+            if prev_cp2 is None:
+                os.environ.pop("OPTI_COMPACT_PROMPT", None)
+            else:
+                os.environ["OPTI_COMPACT_PROMPT"] = prev_cp2
+            if prev_bp2 is None:
+                os.environ.pop("OPTI_BARE_PROMPT", None)
+            else:
+                os.environ["OPTI_BARE_PROMPT"] = prev_bp2
+        print("  - conflict-free serial_arith_into_acc prompt (B/C warnings suppressed): PASS")
+
+        # 7) _has_microarch_potential saturated gate (best_w >= 0.10 vs < 0.10 + area>1.15x rail)
+        mp_sat_state = {
+            "eval_mode": "full_sta", "score_mode": "weighted",
+            "base_area": 100.0, "best_area": 80.0,
+            "base_seq_area": 20.0, "best_seq_area": 20.0,
+            "base_delay_ps": 100.0, "best_delay_ps": 90.0,  # best_w = 0.5*0.2 + 0.3*0.1 = 0.13 >= 0.10
+        }
+        assert graph._has_microarch_potential(
+            {"area": 95.0, "seq_area": 20.0, "delay_ps": 89.0}, mp_sat_state
+        ) is False  # raw_w = 0.058 < 0.13 - 0.05 = 0.08
+        assert graph._has_microarch_potential(
+            {"area": 88.0, "seq_area": 20.0, "delay_ps": 90.0}, mp_sat_state
+        ) is True   # raw_w = 0.09 >= 0.08
+        assert graph._has_microarch_potential(
+            {"area": 116.0, "seq_area": 20.0, "delay_ps": 50.0}, mp_sat_state
+        ) is False  # area > 1.15x base with no FF cut
+        mp_low_state = {
+            "eval_mode": "full_sta", "score_mode": "weighted",
+            "base_area": 100.0, "best_area": 94.0,
+            "base_seq_area": 20.0, "best_seq_area": 20.0,
+            "base_delay_ps": 100.0, "best_delay_ps": 97.0,  # best_w = 0.039 < 0.10
+        }
+        assert graph._has_microarch_potential(
+            {"area": 97.0, "seq_area": 20.0, "delay_ps": 99.0}, mp_low_state
+        ) is True   # tolerant trigger when best_w < 0.10
+        print("  - _has_microarch_potential saturated gate: PASS")
         print("[PASS] v12 generic upgrades: ALL PASSED!")
 
     print("\n========================================================")
