@@ -26,7 +26,7 @@ import tempfile
 import time
 from typing import Any
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
@@ -34,9 +34,9 @@ from agent import eda, graph  # noqa: E402
 from agent.state import OptState  # noqa: E402
 from scripts import test_equiv_v3  # noqa: E402
 
-LOO_CSV = os.path.join(ROOT_DIR, "experiments", "ablation_local_loo.csv")
-OOD_CSV = os.path.join(ROOT_DIR, "experiments", "ablation_outer_ood.csv")
-VERIFIER_CSV = os.path.join(ROOT_DIR, "experiments", "ablation_verifier_tiers.csv")
+LOO_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "ablation_local_loo.csv")
+OOD_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "ablation_outer_ood.csv")
+VERIFIER_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "ablation_verifier_tiers.csv")
 
 PUB_AND_BLIND_CASES: list[tuple[str, str, str, str]] = [
     ("pub", f"case{i}", os.path.join(ROOT_DIR, "case", f"case{i}", "rtl.v"), "file")

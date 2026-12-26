@@ -16,7 +16,7 @@ run_agent.py —— 基于 LangGraph 的全自动 RTL 优化 CLI 入口
   python run_agent.py --baseline case/case1/rtl.v --mock normal --no-csv
 
   # 导出 LangGraph 真实 Mermaid 流程图
-  python run_agent.py --export-graph plan/agent_graph.mmd
+  python run_agent.py --export-graph docs/archive/plan/agent_graph.mmd
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ def main() -> None:
                     help="综合与评估口径：full_sta=完整面积(含dfflibmap寄存器)+ABC Liberty STA(ps，全项目默认) / demo=历史简化口径")
     ap.add_argument("--score-mode", default="weighted", choices=["strict", "weighted"],
                     help="候选接受判定规则：weighted=按 0.5*面积降幅+0.3*延时降幅 综合分高即接受(默认) / strict=硬红线(面积严格降且延时<=基线)")
-    ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径（默认 experiments/abc_delay/constraints.constr）")
+    ap.add_argument("--constr", default="", help="ABC Liberty 时序约束文件路径（默认 experiments/constraints.constr）")
     ap.add_argument("--csv-path", default="", help="自定义台账 CSV 路径（full_sta 默认写 experiments/results_sta.csv，demo 默认写 experiments/results.csv）")
     ap.add_argument("--exp-tag", default="sta_main", help="实验标签（写入对应口径台账 CSV）")
     ap.add_argument("--strategy", default="langgraph_sta",

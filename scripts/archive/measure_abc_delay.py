@@ -35,7 +35,7 @@ import sys
 import tempfile
 from typing import Any
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
@@ -45,8 +45,8 @@ EXP_TAG = "v6_core_pub"
 CASES = [f"case{i}" for i in range(1, 9)]
 COMB_CASES = {"case1", "case2", "case3", "case4"}
 
-RESULTS_CSV = os.path.join(ROOT_DIR, "experiments", "results.csv")
-OUT_DIR = os.path.join(ROOT_DIR, "experiments", "abc_delay")
+RESULTS_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results.csv")
+OUT_DIR = os.path.join(ROOT_DIR, "experiments", "archive", "abc_delay")
 LOGS_DIR = os.path.join(OUT_DIR, "logs")
 REMAP_LOGS_DIR = os.path.join(LOGS_DIR, "remap")
 CONSTR_PATH = os.path.join(OUT_DIR, "constraints.constr")

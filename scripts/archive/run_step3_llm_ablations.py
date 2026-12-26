@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from typing import Any
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
@@ -45,7 +45,7 @@ def _check_api_reachable() -> None:
         print(f"[ERROR] Cannot reach LLM endpoint {host}:{port}: {exc}", file=sys.stderr, flush=True)
         sys.exit(2)
 
-STEP3_CSV = os.path.join(ROOT_DIR, "experiments", "ablation_step3_llm.csv")
+STEP3_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "ablation_step3_llm.csv")
 
 ALL_10_CASES: list[tuple[str, str, str, str]] = [
     ("pub", f"case{i}", os.path.join(ROOT_DIR, "case", f"case{i}", "rtl.v"), "file")

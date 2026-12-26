@@ -14,10 +14,10 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REPORT = os.path.join(ROOT, "docs", "reports", "大作业最终方案报告.md")
-SCORING = os.path.join(ROOT, "experiments", "v6_core", "scoring_three_views.json")
-CSV = os.path.join(ROOT, "experiments", "results.csv")
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+REPORT = os.path.join(ROOT, "docs", "reports", "archive", "大作业最终方案报告.md")
+SCORING = os.path.join(ROOT, "experiments", "archive", "v6_core", "scoring_three_views.json")
+CSV = os.path.join(ROOT, "experiments", "archive", "results.csv")
+sys.path.insert(0, os.path.join(ROOT, "scripts", "archive"))
 import v5_ablation_analysis as va  # noqa: E402
 
 checks = 0
@@ -38,7 +38,7 @@ def main() -> None:
     rows = va.load_rows(CSV)
     scoring = json.load(open(SCORING, encoding="utf-8"))
     md = open(REPORT, encoding="utf-8").read()
-    acceptance = open(os.path.join(ROOT, "experiments", "v6_core", "acceptance_report.md"), encoding="utf-8").read()
+    acceptance = open(os.path.join(ROOT, "experiments", "archive", "v6_core", "acceptance_report.md"), encoding="utf-8").read()
 
     # ---- ledger totals ----
     ok(len(rows) == 230, f"CSV rows expected 230, got {len(rows)}")

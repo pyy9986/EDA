@@ -167,6 +167,7 @@ def test_all() -> None:
         # Extra B-group check: real v1_baseline/case3/optimized.v overflow sign bug caught by L1 SAT!
         c3_gold = os.path.join(ROOT_DIR, "case", "case3", "rtl.v")
         c3_v1 = os.path.join(ROOT_DIR, "out_agent", "v1_baseline", "case3", "optimized.v")
+        r_c3_sat = None
         if os.path.isfile(c3_v1):
             r_c3_sat = _run_eq(c3_gold, c3_v1, "fixed_point_subtractor", os.path.join(td, "c3_v1_sat"), "comb", True)
             assert r_c3_sat["status"] == "FAIL" and r_c3_sat["tb_source"] in (
@@ -471,7 +472,8 @@ endmodule
         })
         assert "端口通过率" in repair_prompt and "首失配" in repair_prompt and "x/z" in repair_prompt
         assert "L2 诊断摘要" in repair_prompt and "首次差异" in repair_prompt and "gold=" in repair_prompt
-        sat_note700 = eda.summarize_error_note("equiv", r_c3_sat["summary"], max_chars=700)
+        sat_src_summary = r_c3_sat["summary"] if r_c3_sat is not None else r_ox["summary"]
+        sat_note700 = eda.summarize_error_note("equiv", sat_src_summary, max_chars=700)
         assert "反例输入" in sat_note700 and "gold=" in sat_note700, sat_note700
         early_gold = {"p": [(0, "0"), (10, "0")]}
         early_opt = {"p": [(0, "1"), (10, "1")]}

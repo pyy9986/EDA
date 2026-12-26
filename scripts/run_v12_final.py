@@ -26,12 +26,12 @@ if ROOT_DIR not in sys.path:
 from agent import llm_client  # noqa: E402
 
 V12_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v12_final.csv")
-V11_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v11_final.csv")
-V10_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v10_final.csv")
-V9_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v9_final.csv")
-V8_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v8_final.csv")
-V7_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v7_final.csv")
-OLD_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta.csv")
+V11_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v11_final.csv")
+V10_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v10_final.csv")
+V9_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v9_final.csv")
+V8_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v8_final.csv")
+V7_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v7_final.csv")
+OLD_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta.csv")
 
 
 def _check_api_reachable(model: str) -> None:

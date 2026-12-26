@@ -14,7 +14,7 @@ if ROOT_DIR not in sys.path:
 
 import tools  # noqa: E402
 
-DEFAULT_CONSTR_PATH = os.path.join(ROOT_DIR, "experiments", "abc_delay", "constraints.constr")
+DEFAULT_CONSTR_PATH = os.path.join(ROOT_DIR, "experiments", "constraints.constr")
 DEFAULT_CONSTR_CONTENT = "set_driving_cell INV_X1\nset_load 10\n"
 _SLOW_GATE_BASES = (
     "OAI33", "AOI33", "AOI222", "OAI222", "AOI221", "OAI221",

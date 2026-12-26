@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-scripts/run_v10_final.py —— v10 全量四维协同终版一键验收（公开 8 例 + 盲测 2 例）
+scripts/run_v11_final.py —— v11 全量极限冲分一键验收（公开 8 例 + 盲测 2 例）
 
 调用 `run_agent.py` 默认配置（full_sta + score-mode=weighted + local-full +
-src-factor-enable + pipeline-enable-sink + kogge-stone-2op + xsafe-gates-bal-mfs +
-Phase-4 全局合批与 Pass-2 互补精修 + 10/10 全量 LLM 闭环），结果写入独立台账
-`experiments/results_sta_v10_final.csv`，绝不触碰任何冻结文件。
+src-drop-or-flag + src-drop-neg-msb + 紧凑共享 OR-前缀条件取反 + zero-sum-detect +
+prefix-cmp-bk/ks + ABC9/LUT4/MFS2 配方矩阵 + Pass-2 扩展精修 + LLM×CrossLayer 跨层协同 +
+10/10 全量 LLM 真实闭环），结果写入独立台账 `experiments/results_sta_v11_final.csv`，
+绝不触碰任何冻结文件。
 """
 
 from __future__ import annotations
@@ -18,17 +19,18 @@ import subprocess
 import sys
 import urllib.parse
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from agent import llm_client  # noqa: E402
 
-V10_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v10_final.csv")
-V9_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v9_final.csv")
-V8_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v8_final.csv")
-V7_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v7_final.csv")
-OLD_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta.csv")
+V11_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v11_final.csv")
+V10_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v10_final.csv")
+V9_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v9_final.csv")
+V8_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v8_final.csv")
+V7_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v7_final.csv")
+OLD_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta.csv")
 
 
 def _check_api_reachable(model: str) -> None:
@@ -76,10 +78,11 @@ def _load_map(path: str) -> dict[str, dict[str, str]]:
 
 
 def _print_summary() -> None:
-    if not os.path.isfile(V10_CSV):
+    if not os.path.isfile(V11_CSV):
         return
-    with open(V10_CSV, encoding="utf-8-sig", newline="") as fh:
-        v10_rows = list(csv.DictReader(fh))
+    with open(V11_CSV, encoding="utf-8-sig", newline="") as fh:
+        v11_rows = list(csv.DictReader(fh))
+    v10_map = _load_map(V10_CSV)
     v9_map = _load_map(V9_CSV)
     v8_map = _load_map(V8_CSV)
     v7_map = _load_map(V7_CSV)
@@ -116,46 +119,50 @@ def _print_summary() -> None:
             f"| calls={calls:2d} tok={ttok:6d} (in={ptok}, out={ctok}) | {sec:6.1f}s"
         )
 
-    print("\n================ v10 终版全量验收汇总 ================")
-    _agg("v10_final 公开组合 4 例", [r for r in v10_rows if r["case"] in {"case1", "case2", "case3", "case4"}])
-    _agg("v10_final 公开时序 4 例", [r for r in v10_rows if r["case"] in {"case5", "case6", "case7", "case8"}])
-    _agg("v10_final 公开 8 例", [r for r in v10_rows if r["case"] in pub_names])
-    _agg("v10_final 盲测 2 例", [r for r in v10_rows if r["case"] in blind_names])
-    _agg("v10_final 全量 10 例", v10_rows)
+    print("\n================ v11 终版全量验收汇总 ================")
+    _agg("v11_final 公开组合 4 例", [r for r in v11_rows if r["case"] in {"case1", "case2", "case3", "case4"}])
+    _agg("v11_final 公开时序 4 例", [r for r in v11_rows if r["case"] in {"case5", "case6", "case7", "case8"}])
+    _agg("v11_final 公开 8 例", [r for r in v11_rows if r["case"] in pub_names])
+    _agg("v11_final 盲测 2 例", [r for r in v11_rows if r["case"] in blind_names])
+    _agg("v11_final 全量 10 例", v11_rows)
+    if v10_map:
+        _agg("v10_final 公开 8 例", [v10_map[r["case"]] for r in v11_rows if r["case"] in pub_names and r["case"] in v10_map])
+        _agg("v10_final 全量 10 例", [v10_map[r["case"]] for r in v11_rows if r["case"] in v10_map])
     if v9_map:
-        _agg("v9_final 公开 8 例", [v9_map[r["case"]] for r in v10_rows if r["case"] in pub_names and r["case"] in v9_map])
-        _agg("v9_final 全量 10 例", [v9_map[r["case"]] for r in v10_rows if r["case"] in v9_map])
+        _agg("v9_final 全量 10 例", [v9_map[r["case"]] for r in v11_rows if r["case"] in v9_map])
     if v8_map:
-        _agg("v8_final 全量 10 例", [v8_map[r["case"]] for r in v10_rows if r["case"] in v8_map])
+        _agg("v8_final 全量 10 例", [v8_map[r["case"]] for r in v11_rows if r["case"] in v8_map])
     if v7_map:
-        _agg("v7_final 全量 10 例", [v7_map[r["case"]] for r in v10_rows if r["case"] in v7_map])
+        _agg("v7_final 全量 10 例", [v7_map[r["case"]] for r in v11_rows if r["case"] in v7_map])
     if old_map:
-        _agg("旧版 sta_final_core 10 例", [old_map[r["case"]] for r in v10_rows if r["case"] in old_map])
+        _agg("旧版 sta_final_core 10 例", [old_map[r["case"]] for r in v11_rows if r["case"] in old_map])
 
-    print("\n逐例对比 (v9 -> v10 终版):")
-    for r in v10_rows:
-        o = v9_map.get(r["case"], {})
-        da10, dd10, w10 = _row_metrics(r)
+    print("\n逐例对比 (v10 -> v11 终版):")
+    for r in v11_rows:
+        o = v10_map.get(r["case"], {})
+        da11, dd11, w11 = _row_metrics(r)
         if o:
-            da9, dd9, w9 = _row_metrics(o)
-            v9_s = (
-                f"{da9:+6.2f}%/{dd9:+6.2f}% (W={w9:+5.2f}, tok={o.get('total_tokens','-'):>5s}, "
+            da10, dd10, w10 = _row_metrics(o)
+            v10_s = (
+                f"{da10:+6.2f}%/{dd10:+6.2f}% (W={w10:+5.2f}, tok={o.get('total_tokens','-'):>5s}, "
                 f"{float(o.get('elapsed_sec', 0.0)):5.1f}s)"
             )
+            dw = f"{w11 - w10:+5.2f}"
         else:
-            v9_s = "-"
+            v10_s = "-"
+            dw = "  -  "
         print(
-            f"  {r['case']:13s} | v9({v9_s}) -> v10({da10:+6.2f}%/{dd10:+6.2f}% (W={w10:+5.2f}, "
-            f"tok={r['total_tokens']:>5s}, {float(r['elapsed_sec']):5.1f}s)) | "
+            f"  {r['case']:13s} | v10({v10_s}) -> v11({da11:+6.2f}%/{dd11:+6.2f}% (W={w11:+5.2f}, "
+            f"tok={r['total_tokens']:>5s}, {float(r['elapsed_sec']):5.1f}s)) | dW={dw} | "
             f"{r['equiv_evidence']:16s} | {r['stop_reason']}"
         )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="v10 四维协同终版一键全量验收（10 例）")
+    ap = argparse.ArgumentParser(description="v11 全量极限冲分一键验收（10 例）")
     ap.add_argument("--model", default="deepseek-flash", help="锁定 LLM 模型（默认 deepseek-flash）")
-    ap.add_argument("--summary-only", action="store_true", help="仅汇总已有 results_sta_v10_final.csv")
-    ap.add_argument("--resume", action="store_true", help="断点续跑：跳过已在 results_sta_v10_final.csv 中的用例")
+    ap.add_argument("--summary-only", action="store_true", help="仅汇总已有 results_sta_v11_final.csv")
+    ap.add_argument("--resume", action="store_true", help="断点续跑：跳过已在 results_sta_v11_final.csv 中的用例")
     args = ap.parse_args()
 
     if args.summary_only:
@@ -164,11 +171,11 @@ def main() -> None:
 
     _check_api_reachable(args.model)
     done_cases: set[str] = set()
-    if args.resume and os.path.isfile(V10_CSV):
-        with open(V10_CSV, encoding="utf-8-sig", newline="") as fh:
+    if args.resume and os.path.isfile(V11_CSV):
+        with open(V11_CSV, encoding="utf-8-sig", newline="") as fh:
             done_cases = {r["case"] for r in csv.DictReader(fh) if r.get("case")}
-    elif os.path.isfile(V10_CSV):
-        os.remove(V10_CSV)
+    elif os.path.isfile(V11_CSV):
+        os.remove(V11_CSV)
 
     py = sys.executable
     run_agent = os.path.join(ROOT_DIR, "run_agent.py")
@@ -182,8 +189,8 @@ def main() -> None:
             *pub_flag,
             "--model", args.model,
             "--score-mode", "weighted",
-            "--exp-tag", "v10_final_pub",
-            "--csv-path", V10_CSV,
+            "--exp-tag", "v11_final_pub",
+            "--csv-path", V11_CSV,
         ])
 
     # 2. Blind 2 cases via default CLI (all-LLM, auto TB)
@@ -200,8 +207,8 @@ def main() -> None:
             "--equiv-tb", "auto",
             "--model", args.model,
             "--score-mode", "weighted",
-            "--exp-tag", "v10_final_blind",
-            "--csv-path", V10_CSV,
+            "--exp-tag", "v11_final_blind",
+            "--csv-path", V11_CSV,
         ])
 
     _print_summary()

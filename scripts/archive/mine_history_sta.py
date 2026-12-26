@@ -30,19 +30,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent import eda  # noqa: E402
 
-OUT_DIR = ROOT / "experiments" / "sta_mining"
+OUT_DIR = ROOT / "experiments" / "archive" / "sta_mining"
 WORK_DIR = OUT_DIR / "work"
 WINNERS_DIR = OUT_DIR / "winners"
 MANIFEST_PATH = WORK_DIR / "candidate_manifest.json"
 BASELINES_PATH = WORK_DIR / "baselines.json"
 RESULTS_PATH = WORK_DIR / "results.json"
-CONSTR_PATH = ROOT / "experiments" / "abc_delay" / "constraints.constr"
+CONSTR_PATH = ROOT / "experiments" / "archive" / "abc_delay" / "constraints.constr"
 EVAL_MODE = "full_sta"
 CASES = [f"case{i}" for i in range(1, 9)]
 
@@ -930,7 +930,7 @@ def _evidence_cell(r: dict[str, Any]) -> str:
 
 def _baseline_repro_line(baselines: dict[str, dict[str, Any]]) -> str:
     """只读核对：本次基线数值是否与 results_sta.csv 的 local_sta_pub 行一致。"""
-    p = ROOT / "experiments" / "results_sta.csv"
+    p = ROOT / "experiments" / "archive" / "results_sta.csv"
     if not p.is_file():
         return ""
     try:

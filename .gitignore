@@ -7,6 +7,9 @@ out/
 work/
 out_agent/
 work_agent/
+experiments/archive/*/logs/
+experiments/archive/sta_mining/work/
+experiments/archive/abc_delay/logs/remap/
 *.vcd
 *.vvp
 *.log

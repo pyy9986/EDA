@@ -18,16 +18,16 @@ import subprocess
 import sys
 import urllib.parse
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from agent import llm_client  # noqa: E402
 
-V9_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v9_final.csv")
-V8_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v8_final.csv")
-V7_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta_v7_final.csv")
-OLD_CSV = os.path.join(ROOT_DIR, "experiments", "results_sta.csv")
+V9_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v9_final.csv")
+V8_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v8_final.csv")
+V7_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta_v7_final.csv")
+OLD_CSV = os.path.join(ROOT_DIR, "experiments", "archive", "results_sta.csv")
 
 
 def _check_api_reachable(model: str) -> None:

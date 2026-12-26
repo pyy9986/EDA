@@ -19,8 +19,8 @@ import csv
 import os
 from typing import Any, Iterable
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_CSV = os.path.join(ROOT, "experiments", "results.csv")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_CSV = os.path.join(ROOT, "experiments", "archive", "results.csv")
 
 AREA_TARGET_PCT = 16.0
 DEPTH_TARGET_PCT = 8.0
